@@ -118,7 +118,7 @@ pub extern "C" fn tp_parse_tidal(bytes: u32) -> u32 {
         };
         let parsed = rustel_transpiler::on_caller_stack(|| rustel_transpiler::parse_tidal(text));
         RESULT.with_borrow_mut(|result| {
-            wire::encode_tidal_into(parsed.as_ref().map_err(String::as_str), result);
+            wire::encode_tidal_into(parsed.as_ref(), result);
             result.len() as u32
         })
     })
@@ -142,7 +142,7 @@ pub extern "C" fn tp_parse_mondo(bytes: u32, offset: i32, wrap_square: u32) -> u
             rustel_transpiler::parse_mondo(text, base, wrap_square != 0)
         });
         RESULT.with_borrow_mut(|result| {
-            wire::encode_mondo_into(parsed.as_ref().map_err(String::as_str), result);
+            wire::encode_mondo_into(parsed.as_ref(), result);
             result.len() as u32
         })
     })

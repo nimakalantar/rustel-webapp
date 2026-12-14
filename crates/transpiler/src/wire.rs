@@ -360,8 +360,12 @@ fn push_tidal_expr(out: &mut String, expr: &TidalExpr) {
             out.push(',');
             push_tidal_expr(out, body);
         }
-        TidalExpr::List(items) => {
-            out.push_str("\"l\",[");
+        TidalExpr::List(items) | TidalExpr::Tuple(items) => {
+            out.push_str(if matches!(expr, TidalExpr::Tuple(_)) {
+                "\"t\",["
+            } else {
+                "\"l\",["
+            });
             for (i, item) in items.iter().enumerate() {
                 comma(out, i);
                 push_tidal_expr(out, item);
@@ -389,13 +393,51 @@ fn push_tidal_expr(out: &mut String, expr: &TidalExpr) {
             out.push_str("],");
             push_tidal_expr(out, body);
         }
+        TidalExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            out.push_str("\"if\",");
+            push_tidal_expr(out, cond);
+            out.push(',');
+            push_tidal_expr(out, then_branch);
+            out.push(',');
+            push_tidal_expr(out, else_branch);
+        }
+        TidalExpr::Do(stmts) => {
+            out.push_str("\"do\",[");
+            for (i, stmt) in stmts.iter().enumerate() {
+                comma(out, i);
+                out.push('[');
+                match stmt {
+                    TidalStmt::Bind { name, params, body } => {
+                        out.push_str("\"b\",");
+                        string(out, name);
+                        out.push(',');
+                        push_strings(out, params);
+                        out.push(',');
+                        push_tidal_expr(out, body);
+                    }
+                    TidalStmt::Expr(expr) => {
+                        out.push_str("\"e\",");
+                        push_tidal_expr(out, expr);
+                    }
+                }
+                out.push(']');
+            }
+            out.push(']');
+        }
         TidalExpr::Unit => out.push_str("\"u\""),
     }
     out.push(']');
 }
 
 /// Encodes a parsed Tidal program or parse error into `out`.
-pub fn encode_tidal_into(parsed: Result<&TidalProgram, &str>, out: &mut String) {
+pub fn encode_tidal_into<E: std::fmt::Display>(
+    parsed: Result<&TidalProgram, &E>,
+    out: &mut String,
+) {
     out.clear();
     match parsed {
         Ok(program) => {
@@ -423,7 +465,7 @@ pub fn encode_tidal_into(parsed: Result<&TidalProgram, &str>, out: &mut String) 
         }
         Err(msg) => {
             out.push_str("{\"err\":");
-            string(out, msg);
+            string(out, &msg.to_string());
             out.push('}');
         }
     }
@@ -523,7 +565,7 @@ fn push_mondo_expr(out: &mut String, expr: &MondoExpr) {
 }
 
 /// Encodes a parsed Mondo expression or parse error into `out`.
-pub fn encode_mondo_into(parsed: Result<&MondoExpr, &str>, out: &mut String) {
+pub fn encode_mondo_into<E: std::fmt::Display>(parsed: Result<&MondoExpr, &E>, out: &mut String) {
     out.clear();
     match parsed {
         Ok(expr) => {
@@ -533,7 +575,7 @@ pub fn encode_mondo_into(parsed: Result<&MondoExpr, &str>, out: &mut String) {
         }
         Err(msg) => {
             out.push_str("{\"err\":");
-            string(out, msg);
+            string(out, &msg.to_string());
             out.push('}');
         }
     }
@@ -559,12 +601,14 @@ pub fn encode_lint_into(source: &str, lang: u32, out: &mut String) {
     match lang {
         1 => {
             if let Err(msg) = rustel_transpiler::parse_mondo(source, None, false) {
-                lint_entry_json(out, &msg, 0, Some(source.len()));
+                let from = msg.offset.unwrap_or(0).min(source.len());
+                lint_entry_json(out, &msg.message, from, Some(source.len()));
             }
         }
         2 => {
             if let Err(msg) = rustel_transpiler::parse_tidal(source) {
-                lint_entry_json(out, &msg, 0, Some(source.len()));
+                let from = msg.offset.unwrap_or(0).min(source.len());
+                lint_entry_json(out, &msg.message, from, Some(source.len()));
             }
         }
         3 => {

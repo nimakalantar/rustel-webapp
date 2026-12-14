@@ -254,6 +254,8 @@ export function installLanguages(
         return evalTidalBind(node[1], node[2], env, baseOffset, next);
       case "l":
         return node[1].map((item) => ev(item));
+      case "t":
+        return node[1].map((item) => ev(item));
       case "r": {
         const a = ev(node[1]);
         const b = ev(node[2]);
@@ -271,6 +273,22 @@ export function installLanguages(
           child[name] = evalTidalBind(params, rhs, child, baseOffset, next);
         }
         return ev(node[2], child);
+      }
+      case "if":
+        return ev(node[1]) ? ev(node[2]) : ev(node[3]);
+      case "do": {
+        const child = cloneEnv(env);
+        let result: unknown;
+        for (const stmt of node[1]) {
+          if (stmt[0] === "b") {
+            const value = evalTidalBind(stmt[2], stmt[3], child, baseOffset, next);
+            child[stmt[1]] = value;
+            result = value;
+          } else {
+            result = evalTidal(stmt[1], child, baseOffset, next);
+          }
+        }
+        return result;
       }
       case "u":
         return undefined;
