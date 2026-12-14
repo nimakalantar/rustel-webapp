@@ -10,7 +10,14 @@
 //   uninit -> offline (short-lived WAV render in sandbox, exits on completion)
 //   * -> dead         (fatal error or stopped turns)
 
-import type { FromFrame, Position, ToFrame, TraceEvent, WidgetInfo } from "../protocol.ts";
+import {
+  BUNDLED_STRETCH_VARIANT,
+  type FromFrame,
+  type Position,
+  type ToFrame,
+  type TraceEvent,
+  type WidgetInfo,
+} from "../protocol.ts";
 import {
   audioFrame,
   type Bridge,
@@ -52,6 +59,7 @@ import type { PatternObject } from "./score/binding.ts";
 import { ALLOWED_GLOBALS, lockdown, requireLockdown } from "./score/lockdown.ts";
 import type { SampleSpec } from "./score/names.ts";
 import { openScoreHost, type ScoreHost } from "./score/score.ts";
+import { createStretchRenderer } from "./stretch.ts";
 import { createTranspiler, type Transpiled, type Transpiler } from "./transpiler.ts";
 
 const TURN_MS = 10;
@@ -122,6 +130,7 @@ export type ToWorker =
       samples: OfflineSamplePcm[];
       fonts: OfflineFontPcm[];
       stretches: OfflineStretch[];
+      stretchModule?: WebAssembly.Module;
       variants: [string, number][];
     }
   | Extract<ToFrame, { type: "play" | "set" | "stop" }>;
@@ -241,7 +250,7 @@ interface OfflineDspExports {
   dsp_set_limiter(flags: number, ceilingDb: number): void;
   dsp_sample_begin(id: number, sampleRate: number, channels: number, totalSamples: number): number;
   dsp_sample_commit(id: number): number;
-  dsp_sample_stretch(src: number, dst: number, begin: number, end: number, ratio: number): number;
+  dsp_sample_pcm(id: number): number;
   dsp_sample_frames(id: number): number;
   dsp_sample_channels(id: number): number;
   dsp_sample_rate(id: number): number;
@@ -615,6 +624,7 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
   const installed = new Map<string, number>();
   const stretchedBodies = new Set<string>();
   const fontsDone = new Set<string>();
+  let renderStretch: ReturnType<typeof createStretchRenderer> | undefined;
   const fetchAndApply = async (ss: SampleSpec[], items: SampleRequest[]) => {
     const reply = await new Promise<Extract<ToWorker, { type: "or" }>>((resolve) => {
       offlineWaiter = resolve;
@@ -646,30 +656,32 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
         await handle({ type: "fr", m: { ...f, zones } });
       }
     }
+    if (reply.stretchModule) renderStretch ??= createStretchRenderer(reply.stretchModule);
     for (const st of reply.stretches) {
       const key = `${st.sound}:${st.variant}#${st.ratio}:${st.begin}:${st.end}`;
       if (stretchedBodies.has(key)) continue;
       // The bundled `bd` lives in slot 0 of every renderer.
       const sourceId =
-        installed.get(`${st.sound}:${st.variant}`) ??
-        (st.sound === "bd" && st.variant === 0 ? 0 : undefined);
-      if (sourceId === undefined) continue;
-      const id = nextSlot++;
-      if (id > 2047) continue;
-      const bytes = dsp.dsp_sample_stretch(sourceId, id, st.begin, st.end, st.ratio);
-      if (bytes <= 0) continue;
-      const frames = dsp.dsp_sample_frames(id);
-      const ch = dsp.dsp_sample_channels(id);
-      const rate = dsp.dsp_sample_rate(id);
-      const ds = ch > 0 && rate > 0 ? frames / ch / rate : 0;
+        st.variant === BUNDLED_STRETCH_VARIANT ? 0 : installed.get(`${st.sound}:${st.variant}`);
+      if (sourceId === undefined || !renderStretch) continue;
+      const ch = dsp.dsp_sample_channels(sourceId);
+      const frames = dsp.dsp_sample_frames(sourceId);
+      const ptr = dsp.dsp_sample_pcm(sourceId);
+      if (!ptr || !frames || !ch) continue;
+      const pcm = new Float32Array(dsp.memory.buffer, ptr, frames * ch);
+      const body = renderStretch({ ...st, pcm, ch, sr: dsp.dsp_sample_rate(sourceId) }, sr);
+      if (!body) continue;
+      const id = installPcm(body.sr, body.ch, body.pcm);
+      if (!id) continue;
+      const ds = body.pcm.length / body.ch / body.sr;
       stretchedBodies.add(key);
       installedNow += 1;
       await handle({
         type: "xs",
-        m: { ...st, id, ds, sr: rate || sr, ch, bytes },
+        m: { ...st, id, ds, sr: body.sr, ch: body.ch, bytes: body.pcm.byteLength },
       });
     }
-    return { reply, installedNow };
+    return installedNow;
   };
 
   if (outcome.sampleSpecs.length > 0) await fetchAndApply(outcome.sampleSpecs, []);
@@ -679,13 +691,13 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     for (let f = 0; f < totalFrames; f += 512) {
       for (let g = 0; engine.engine_turn(f, 64) === 64 && g < 7; g += 1) {}
       const reqs = takeSampleReqs();
-      if (reqs) for (const it of reqs) if (needed.length < 96) needed.push(it);
+      if (reqs) needed.push(...reqs);
     }
     engine.engine_stop();
     if (!needed.length) break;
     // A source arrives in one pass and its stretch is asked for in the next,
     // so keep turning while a pass installs anything new.
-    if ((await fetchAndApply([], needed)).installedNow === 0) break;
+    if ((await fetchAndApply([], needed)) === 0) break;
   }
 
   if (message.mx !== undefined) {

@@ -38,7 +38,7 @@ import {
   VisualEngine,
 } from "../../src/app/visuals.ts";
 import { type ReadyStretchMeta, SampleManager } from "../../src/engine/samples.ts";
-import type { WidgetInfo } from "../../src/protocol.ts";
+import { BUNDLED_STRETCH_VARIANT, type WidgetInfo } from "../../src/protocol.ts";
 
 function makeWidget(
   id: string,
@@ -1230,7 +1230,8 @@ describe("SampleManager waveform preview", () => {
               duration: 0.1,
               getChannelData: () => new Float32Array(4800),
             }) as unknown as AudioBuffer,
-          installToWorklet(id) {
+          installToWorklet(id, _sr, _ch, pcm) {
+            structuredClone(pcm, { transfer: [pcm.buffer] });
             installed.push(id);
             return true;
           },
@@ -1394,12 +1395,14 @@ describe("SampleManager waveform preview", () => {
         },
       ]);
       const out = await mgr.offline([
+        ["bd", BUNDLED_STRETCH_VARIANT, 2, 0, 1],
         ["pad", 0, 2, 0, 1],
         ["pad", 0, 0.5, 0.5, 1],
       ]);
       assert.equal(decodes, 1, "the source is decoded once");
       assert.equal(out.samples.length, 1);
       assert.deepEqual(out.stretches, [
+        { sound: "bd", variant: BUNDLED_STRETCH_VARIANT, ratio: 2, begin: 0, end: 1 },
         { sound: "pad", variant: 0, ratio: 2, begin: 0, end: 1 },
         { sound: "pad", variant: 0, ratio: 0.5, begin: 0.5, end: 1 },
       ]);

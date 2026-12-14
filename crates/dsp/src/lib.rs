@@ -12,13 +12,13 @@ use rustel_audio::live_control::LiveControlUpdate;
 use rustel_audio::reverb::{
     IrParams, MAX_REVERB_SECONDS, OrbitReverb, ReverbParams, ReverbResponse,
 };
-use rustel_audio::time_stretch::{settled_ratio, settled_region, stretched_region};
 use rustel_audio::tripwire::{self, TripwireAlloc, Violations};
 use rustel_audio::{
     DecodedSample, LiveFlipAtomics, LiveScalarBackend, Ring, SAMPLE_BANK_CAPACITY, SampleId,
 };
 use rustel_web_wire::{
-    CONTROL_WORDS, MAX_ORBITS, REVERB_NEED_WORDS, WireEvent, canonical_event, unpack,
+    CONTROL_WORDS, MAX_ORBITS, MAX_SAMPLE_FLOATS, REVERB_NEED_WORDS, WireEvent, canonical_event,
+    unpack,
 };
 
 #[global_allocator]
@@ -39,7 +39,6 @@ pub const GENERATION: usize = 7;
 
 const RING_RECORDS: usize = 64;
 const DEFAULT_WEB_POLYPHONY: usize = 128;
-const MAX_SAMPLE_FLOATS: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_REVERB_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REVERB_UNUSED_BYTES: usize = 5 * 1024 * 1024;
@@ -1512,97 +1511,6 @@ pub extern "C" fn dsp_sample_commit(id: u32) -> i32 {
     }
 }
 
-/// Installs the stretch of `begin..end` of sample `src` into slot `dst`.
-/// Returns the derived body's resident bytes, or -1 on an error. Runs between
-/// render quanta, so the vocoder never touches the audio callback.
-#[unsafe(no_mangle)]
-pub extern "C" fn dsp_sample_stretch(src: u32, dst: u32, begin: f64, end: f64, ratio: f64) -> i32 {
-    let Some(dsp) = dsp() else { return -1 };
-    if src as usize >= SAMPLE_BANK_CAPACITY
-        || dst == 0
-        || dst as usize >= SAMPLE_BANK_CAPACITY
-        || src == dst
-    {
-        return -1;
-    }
-    let Ok(region) = settled_region((begin, end)) else {
-        return -1;
-    };
-    let Ok(ratio) = settled_ratio(ratio) else {
-        return -1;
-    };
-    let Some(source) = dsp.live.sample(SampleId(src)) else {
-        return -1;
-    };
-    // Bound the render before the vocoder allocates it: a long source at a
-    // high ratio would otherwise reserve its whole output first.
-    let channels = usize::from(source.channels());
-    if channels == 0 {
-        return -1;
-    }
-    let source_frames = source.frames() as f64;
-    let from = (region.0 * source_frames).round() as usize;
-    let to = (region.1 * source_frames).round() as usize;
-    if to <= from {
-        return -1;
-    }
-    let out_frames = ((to - from) as f64 * f64::from(ratio)).round();
-    if !(1.0..=f64::from(u32::MAX)).contains(&out_frames) {
-        return -1;
-    }
-    let predicted_floats = (out_frames as usize).saturating_mul(channels);
-    if predicted_floats == 0 || predicted_floats > MAX_SAMPLE_FLOATS {
-        return -1;
-    }
-    let displaced_bytes = dsp
-        .live
-        .sample(SampleId(dst))
-        .map_or(0, |old| old.pcm_bytes());
-    let predicted_bytes = predicted_floats.saturating_mul(size_of::<f32>());
-    if dsp
-        .sample_bytes
-        .saturating_sub(displaced_bytes)
-        .saturating_add(predicted_bytes)
-        > MAX_TOTAL_SAMPLE_BYTES
-    {
-        return -1;
-    }
-    let Ok(stretched) = stretched_region(source, region, ratio) else {
-        return -1;
-    };
-    let target_rate = dsp.live.sample_rate();
-    let sample = if stretched.sample_rate() != target_rate {
-        match stretched.resampled_to(target_rate) {
-            Ok(resampled) => resampled,
-            Err(_) => return -1,
-        }
-    } else {
-        stretched
-    };
-    let added = sample.pcm_bytes();
-    if added == 0 || added / size_of::<f32>() > MAX_SAMPLE_FLOATS {
-        return -1;
-    }
-    if dsp
-        .sample_bytes
-        .saturating_sub(displaced_bytes)
-        .saturating_add(added)
-        > MAX_TOTAL_SAMPLE_BYTES
-    {
-        return -1;
-    }
-    match dsp.live.install_sample(SampleId(dst), Box::new(sample)) {
-        Ok(displaced) => {
-            if let Some(old) = displaced {
-                dsp.sample_bytes = dsp.sample_bytes.saturating_sub(old.pcm_bytes());
-            }
-            dsp.sample_bytes = dsp.sample_bytes.saturating_add(added);
-            i32::try_from(added).unwrap_or(i32::MAX)
-        }
-        Err(_) => -1,
-    }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn dsp_sample_clear(id: u32) -> u32 {
     let Some(dsp) = dsp() else { return 0 };
@@ -2171,81 +2079,6 @@ mod tests {
         let before_allocs = dsp_allocations();
         dsp_render(0.0, 0);
         assert_eq!(dsp_allocations(), before_allocs);
-    }
-
-    #[test]
-    fn a_stretch_seats_a_longer_body_and_keeps_the_source() {
-        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
-        let frames = 48_000u32;
-        let ptr = dsp_sample_begin(1, 48_000, 1, frames);
-        assert!(!ptr.is_null());
-        unsafe {
-            let buf = std::slice::from_raw_parts_mut(ptr, frames as usize);
-            for (i, value) in buf.iter_mut().enumerate() {
-                *value = (i as f32 * 1_000.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
-            }
-        }
-        assert!(dsp_sample_commit(1) >= 0);
-        let before = dsp_sample_bytes();
-        let bytes = dsp_sample_stretch(1, 2, 0.0, 1.0, 2.0);
-        assert!(bytes > 0);
-        assert_eq!(dsp_sample_bytes(), before + bytes as u32);
-        {
-            let dsp = dsp().expect("dsp live");
-            let body = dsp.live.sample(SampleId(2)).expect("the derived body");
-            assert_eq!(body.frames(), 96_000, "two seconds at 48 kHz");
-            assert_eq!(body.sample_rate(), 48_000);
-            assert!(
-                dsp.live.sample(SampleId(1)).is_some(),
-                "the source keeps its slot"
-            );
-        }
-        // The same slot, a missing source, an empty region and a zero ratio are refused.
-        assert_eq!(dsp_sample_stretch(1, 1, 0.0, 1.0, 2.0), -1);
-        assert_eq!(dsp_sample_stretch(9, 3, 0.0, 1.0, 2.0), -1);
-        assert_eq!(dsp_sample_stretch(1, 3, 0.5, 0.5, 2.0), -1);
-        assert_eq!(dsp_sample_stretch(1, 3, 0.0, 1.0, 0.0), -1);
-    }
-
-    #[test]
-    fn the_bundled_bd_stretches_and_its_pcm_reads_back() {
-        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
-        assert!(
-            dsp().expect("dsp live").live.sample(SampleId(0)).is_some(),
-            "init seats the bundled bd before any pack loads"
-        );
-        let bytes = dsp_sample_stretch(0, 5, 0.0, 1.0, 2.0);
-        assert!(bytes > 0, "the bundled bd stretches");
-        assert!(dsp_sample_frames(5) > 0);
-        assert_eq!(dsp_sample_channels(5), 1);
-        assert!(dsp_sample_rate(5) >= 8_000);
-        assert!(!dsp_sample_pcm(5).is_null());
-        // An empty slot reads back as nothing.
-        assert_eq!(dsp_sample_frames(2046), 0);
-        assert_eq!(dsp_sample_channels(2046), 0);
-        assert_eq!(dsp_sample_rate(2046), 0);
-        assert!(dsp_sample_pcm(2046).is_null());
-    }
-
-    #[test]
-    fn an_oversized_stretch_is_refused_before_the_vocoder_allocates_it() {
-        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
-        // Half the per-sample ceiling, at 16x, would produce eight ceilings.
-        let frames = MAX_SAMPLE_FLOATS / 2;
-        let ptr = dsp_sample_begin(7, 48_000, 1, frames as u32);
-        assert!(!ptr.is_null());
-        assert!(dsp_sample_commit(7) >= 0);
-        let before = dsp_sample_bytes();
-        assert_eq!(dsp_sample_stretch(7, 8, 0.0, 1.0, 16.0), -1);
-        assert_eq!(
-            dsp_sample_bytes(),
-            before,
-            "nothing was allocated or installed"
-        );
-        assert_eq!(dsp_sample_frames(8), 0);
     }
 
     #[test]

@@ -2,71 +2,75 @@
 # Builds the wasm modules. The gate and scripts/build.ts both call this file,
 # so one set of cargo commands and path remaps builds every module.
 #
-#     scripts/wasm-build [dsp|engine|transpiler|all]
+#     scripts/wasm-build [dsp|engine|stretch|transpiler|all]
 set -eu
 
 cd "$(dirname "$0")/.."
-root=$(pwd)
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 
-# The narrowest prefix comes last, so the last matching rule names the file
-# without a local path.
-remap="--remap-path-prefix=$HOME=~ \
---remap-path-prefix=$cargo_home=cargo \
---remap-path-prefix=$root=."
+# Git Bash names drives differently from the Windows compiler.
+compiler_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -aw "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
 
-# The renderer builds at size level "s": 31 KB less at brotli 11, and the
-# block time does not move. The engine module stays at level 3, where "s"
-# costs 8% to 17% of query speed.
-# The crate type is named here: Cargo skips fat LTO for a crate which builds an
-# rlib too, and the module grows by 10% at brotli 11.
-build_dsp() {
+# Cargo's separator preserves spaces in paths. The last matching prefix wins.
+sep=$(printf '\037')
+flags="-Ctarget-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext"
+flags="$flags${sep}--remap-path-prefix=$(compiler_path "$HOME")=~"
+flags="$flags${sep}--remap-path-prefix=$(compiler_path "$cargo_home")=cargo"
+flags="$flags${sep}--remap-path-prefix=$(rustc --print sysroot)=rust"
+flags="$flags${sep}--remap-path-prefix=$(compiler_path "$(pwd -P)")=."
+
+# The renderer and the sample stretcher use size level "s" and a 128 KiB stack.
+# Build each as a cdylib so Cargo can apply fat LTO to the full module.
+build_audio_module() {
     CARGO_PROFILE_RELEASE_OPT_LEVEL=s \
-        RUSTFLAGS="-C target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext -C link-arg=-zstack-size=131072 $remap" \
-        cargo rustc --release -p rustel-web-dsp --target wasm32-unknown-unknown \
+        CARGO_ENCODED_RUSTFLAGS="$flags${sep}-Clink-arg=-zstack-size=131072" \
+        cargo rustc --release -p "rustel-web-$1" --target wasm32-unknown-unknown \
         --crate-type cdylib
 }
 
-# The engine module builds with no fat LTO for now, as `cargo build` gives for
-# a crate with an rlib. With fat LTO the module is 8.5% larger at brotli 11, and
-# the speed difference is not measured yet.
+# Forced inlining duplicates the native engine's query paths. Let LLVM
+# choose which calls to inline. A threshold of 25 at final link keeps the
+# small calls inlined on dense scores within the engine size budget.
 #
 # The stack holds the nesting limits of the engine. A query 512 nodes deep
 # (3.3 KB for each node), also through 16 nested callbacks, uses 1.70 MB. A
 # mini-notation text nested 63 levels uses 0.62 MB, and the 1479 scores of the
 # corpus peak at 0.22 MB. The numbers come from painting the stack of an
-# instance and reading the low mark after the query. A stack of 2 MiB holds
-# the deepest query and 1.5 MiB traps, so 4 MiB leaves 2.4 times the deepest
-# use for a build with other frames.
+# instance and reading the low mark after the query. The engine uses a 2 MiB
+# stack. The deepest query trapped at 1.5 MiB.
 build_engine() {
     CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
-        RUSTFLAGS="-C target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext -C link-arg=-zstack-size=2097152 $remap" \
+        CARGO_ENCODED_RUSTFLAGS="$flags${sep}-Cllvm-args=-force-remove-attribute=alwaysinline${sep}-Clink-arg=-zstack-size=2097152" \
         cargo rustc --release -p rustel-web-engine --target wasm32-unknown-unknown \
-        --crate-type cdylib
+        --crate-type cdylib -- -C llvm-args=-inline-threshold=25
 }
 
-# Level "z" builds 243 KB at brotli 11 against 316 KB at level 3, for 0.02 ms
-# more per transpile. A stack of 1 MiB holds the nesting limit of the engine.
-# The crate type is named here: Cargo skips fat LTO for a crate which builds an
-# rlib too, and the module grows by 8% at brotli 11.
+# The transpiler uses size level "z" and a 1 MiB stack for nested input.
 build_transpiler() {
     CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
-        RUSTFLAGS="-C target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext -C link-arg=-zstack-size=1048576 $remap" \
+        CARGO_ENCODED_RUSTFLAGS="$flags${sep}-Clink-arg=-zstack-size=1048576" \
         cargo rustc --release -p rustel-web-transpiler --target wasm32-unknown-unknown \
         --crate-type cdylib
 }
 
 case "${1:-all}" in
-dsp) build_dsp ;;
+dsp|stretch) build_audio_module "$1" ;;
 engine) build_engine ;;
 transpiler) build_transpiler ;;
 all)
-    build_dsp
+    build_audio_module dsp
+    build_audio_module stretch
     build_engine
     build_transpiler
     ;;
 *)
-    echo "usage: scripts/wasm-build [dsp|engine|transpiler|all]" >&2
+    echo "usage: scripts/wasm-build [dsp|engine|stretch|transpiler|all]" >&2
     exit 2
     ;;
 esac

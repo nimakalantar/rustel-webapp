@@ -1,4 +1,4 @@
-// Builds the webapp: the three wasm modules, app & engine bundles, static assets,
+// Builds the webapp's wasm modules, app and engine bundles, static assets,
 // lazy scale table (`scales.json.gz`), curated examples, and build-time extracted
 // `reference.json` from `rustel-core` (all lazy-loaded, 0 first-load bytes).
 //
@@ -585,7 +585,14 @@ export async function bundle(options: Options): Promise<void> {
   });
   await build({
     ...common,
-    entryPoints: ["frame", "worker", "worklet", "stretch-worker"].map((name) =>
+    entryPoints: ["frame", "samples"].map((name) => join(root, `web/src/engine/${name}.ts`)),
+    splitting: true,
+    outdir: engine,
+  });
+  // Each worker boots from one bundle under its own content security policy.
+  await build({
+    ...common,
+    entryPoints: ["worker", "worklet", "stretch-worker"].map((name) =>
       join(root, `web/src/engine/${name}.ts`),
     ),
     outdir: engine,
@@ -629,6 +636,8 @@ export async function bundle(options: Options): Promise<void> {
     .update(minCss.code)
     .update(minToolsCss.code)
     .update(readFileSync(join(engine, "frame.js")))
+    .update(readFileSync(join(engine, "samples.js")))
+    .update(readFileSync(join(engine, "stretch-worker.js")))
     .update(readFileSync(join(engine, "worker.js")))
     .update(readFileSync(join(engine, "worklet.js")))
     .update(minFrameCss.code)
@@ -649,6 +658,7 @@ export async function bundle(options: Options): Promise<void> {
     join(app, "sw.js"),
     readFileSync(join(root, "web/app/sw.js"), "utf8").replaceAll("__BUILD_ID__", buildId),
   );
+  copyFileSync(join(release, "rustel_web_stretch.wasm"), join(engine, "stretch.wasm"));
   copyFileSync(join(release, "rustel_web_dsp.wasm"), join(engine, "dsp.wasm"));
   copyFileSync(join(release, "rustel_web_engine.wasm"), join(engine, "engine.wasm"));
   copyFileSync(join(release, "rustel_web_transpiler.wasm"), join(engine, "transpiler.wasm"));

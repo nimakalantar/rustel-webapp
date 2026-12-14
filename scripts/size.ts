@@ -4,7 +4,7 @@
 //     node scripts/size.ts
 
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { brotliCompressSync, constants } from "node:zlib";
 
 const root = join(import.meta.dirname, "..");
@@ -38,7 +38,9 @@ const LAZY = new Set([
   "app/icon-512.png",
   "engine/scales.json.gz",
   "engine/gm-fonts.json",
+  "engine/samples.js",
   "engine/stretch-worker.js",
+  "engine/stretch.wasm",
 ]);
 const OTHER = "other";
 
@@ -60,6 +62,7 @@ function brotli(path: string): number {
 function groupOf(name: string): string {
   if (LAZY.has(name) || (name.startsWith("app/hydra-") && name.endsWith(".js"))) return "lazy";
   if (name.startsWith("app/chunk-") && name.endsWith(".js")) return "app script";
+  if (name.startsWith("engine/chunk-") && name.endsWith(".js")) return "engine scripts";
   return Object.keys(GROUPS).find((group) => GROUPS[group].includes(name)) ?? OTHER;
 }
 
@@ -68,7 +71,7 @@ const budget: Record<string, number> = JSON.parse(
 );
 const sizes: Record<string, number> = {};
 for (const path of files(dist).sort()) {
-  const name = relative(dist, path);
+  const name = relative(dist, path).split(sep).join("/");
   const group = groupOf(name);
   sizes[group] = (sizes[group] ?? 0) + brotli(path);
 }

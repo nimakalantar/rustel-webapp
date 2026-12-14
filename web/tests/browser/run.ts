@@ -1,6 +1,6 @@
 // The browser test sequence. scripts/browser-test.ts bundles this file and adds
 // the bundle to the built page, so the product page holds no test code. The
-// sequence reaches the page through window.__rustelBench only.
+// sequence uses the bench controls and the engine frame's sample and export messages.
 //
 // Three sessions: `scores` plays real scores and the hostile probe, `closed`
 // meets a Worker script which came with no policy header, and `recovery`
@@ -9,7 +9,14 @@
 // session looks at the editor too.
 
 import { ALLOWED_GLOBALS } from "../../src/engine/score/lockdown.ts";
-import type { Position, Recovered, Refusal, Telemetry } from "../../src/protocol.ts";
+import type {
+  FromFrame,
+  Position,
+  Recovered,
+  Refusal,
+  Telemetry,
+  ToFrame,
+} from "../../src/protocol.ts";
 import browserNames from "../conformance/firefox-worker-names.json";
 
 /** A refused score: its message, and its place in the score text. */
@@ -613,6 +620,52 @@ function engineOrigin(): string {
   return new URL(frame.src).origin;
 }
 
+// Negative request IDs keep these test messages separate from the editor's requests.
+let sampleRequestId = 0;
+
+function requestSample(
+  message: Extract<ToFrame, { type: "exportWav" | "uploadSample" }>,
+): Promise<FromFrame> {
+  const target = (document.getElementById("engine") as HTMLIFrameElement).contentWindow;
+  const origin = engineOrigin();
+  return new Promise((resolve, reject) => {
+    if (target === null) throw new Error("The engine frame is missing.");
+    const timer = setTimeout(() => {
+      removeEventListener("message", receive);
+      reject(new Error("The engine did not reply."));
+    }, 60_000);
+    function receive(event: MessageEvent<FromFrame>): void {
+      const reply = event.data;
+      if (
+        event.source !== target ||
+        event.origin !== origin ||
+        !("id" in reply) ||
+        reply.id !== message.id
+      )
+        return;
+      clearTimeout(timer);
+      removeEventListener("message", receive);
+      if (reply.type === "failed") reject(new Error(reply.error));
+      else resolve(reply);
+    }
+    addEventListener("message", receive);
+    target.postMessage(message, origin, message.type === "uploadSample" ? [message.bytes] : []);
+  });
+}
+
+async function exportTestWav(text: string, seconds: number): Promise<ArrayBuffer> {
+  const reply = await requestSample({
+    type: "exportWav",
+    id: --sampleRequestId,
+    text,
+    seconds,
+    limiter: false,
+  });
+  if (reply.type !== "wavReady" || !reply.bytes)
+    throw new Error("The engine did not return a WAV.");
+  return reply.bytes;
+}
+
 interface Report {
   report: Record<string, Reach>;
   tricks: Record<string, unknown>;
@@ -1119,9 +1172,16 @@ async function scores(result: Result): Promise<void> {
     await bench.play("silence");
     await sleep(120);
     await bench.stop();
-    await bench.uploadSample("stretchtest", sineWav(1, 1000, 48_000));
-    const stretched = await bench.exportWav('s("stretchtest").timeStretch(2)', 3);
-    const plain = await bench.exportWav('s("stretchtest")', 3);
+    await requestSample({
+      type: "uploadSample",
+      id: --sampleRequestId,
+      sound: "stretchtest",
+      variant: 0,
+      name: "stretchtest.wav",
+      bytes: sineWav(1, 1000, 48_000),
+    });
+    const stretched = await exportTestWav('s("stretchtest").timeStretch(2)', 3);
+    const plain = await exportTestWav('s("stretchtest")', 3);
     timeStretch =
       wavRms(stretched, 1.2, 1.9) > 0.05 &&
       wavRms(plain, 1.2, 1.9) < 0.01 &&

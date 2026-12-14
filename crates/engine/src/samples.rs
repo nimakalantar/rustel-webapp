@@ -11,6 +11,9 @@ use crate::binding::tape::Fnv;
 
 type FnvMap<K, V> = HashMap<K, V, BuildHasherDefault<Fnv>>;
 
+/// Stretch-only wire value. Catalog indices are below the u32 variant count.
+const BUNDLED_STRETCH_VARIANT: u32 = u32::MAX;
+
 const MAX_PENDING_REQUESTS: usize = 64;
 /// How many derived bodies one catalog holds. Each costs a bank slot and a
 /// whole render, so a ratio computed from a pattern cannot fill the bank with
@@ -150,10 +153,9 @@ enum StretchState {
     Failed,
 }
 
-struct StretchRequest {
-    key: StretchKey,
-    ratio: f32,
-    region: Region,
+struct CachedStretch {
+    state: StretchState,
+    used_by_score: bool,
 }
 
 #[derive(Default)]
@@ -162,9 +164,8 @@ pub struct SampleCatalog {
     font_staging: Vec<FontZone>,
     requests: RefCell<Vec<(String, u32)>>,
     seen_requests: RefCell<Vec<(String, u32)>>,
-    stretched: RefCell<FnvMap<StretchKey, StretchState>>,
-    stretch_requests: RefCell<Vec<StretchRequest>>,
-    stretch_seen: RefCell<Vec<StretchKey>>,
+    stretched: RefCell<FnvMap<StretchKey, CachedStretch>>,
+    stretch_requests: RefCell<Vec<StretchKey>>,
 }
 
 impl SampleCatalog {
@@ -194,7 +195,6 @@ impl SampleCatalog {
         self.seen_requests.borrow_mut().clear();
         self.stretched.borrow_mut().clear();
         self.stretch_requests.borrow_mut().clear();
-        self.stretch_seen.borrow_mut().clear();
     }
 
     pub fn set_variant_count(&mut self, sound: &str, count: u32) {
@@ -274,15 +274,17 @@ impl SampleCatalog {
             crate::trace::push_json_str(&mut out, &name);
             let _ = write!(out, ",{variant}]");
         }
-        for request in stretches.drain(..) {
+        for key in stretches.drain(..) {
             if !first {
                 out.push(',');
             }
             first = false;
-            let StretchRequest { key, ratio, region } = request;
+            let ratio = f32::from_bits(key.ratio_bits);
+            let begin = f64::from_bits(key.begin_bits);
+            let end = f64::from_bits(key.end_bits);
             out.push('[');
             crate::trace::push_json_str(&mut out, &key.sound);
-            let _ = write!(out, ",{},{ratio},{},{}", key.variant, region.0, region.1);
+            let _ = write!(out, ",{},{ratio},{begin},{end}", key.variant);
             out.push(']');
         }
         out.push(']');
@@ -301,19 +303,19 @@ impl SampleCatalog {
         self.requests.borrow_mut().push(key);
     }
 
-    fn stretch_missing(&self, key: StretchKey, ratio: f32, region: Region) {
-        let mut seen = self.stretch_seen.borrow_mut();
-        if seen.len() >= MAX_TIME_STRETCH_VARIANTS || seen.contains(&key) {
-            return;
+    fn sync_stretch(&mut self, key: StretchKey, state: StretchState) {
+        let stretched = self.stretched.get_mut();
+        if let Some(body) = stretched.get_mut(&key) {
+            body.state = state;
+        } else if stretched.len() < MAX_TIME_STRETCH_VARIANTS {
+            stretched.insert(
+                key,
+                CachedStretch {
+                    state,
+                    used_by_score: false,
+                },
+            );
         }
-        seen.push(key.clone());
-        self.stretch_requests
-            .borrow_mut()
-            .push(StretchRequest { key, ratio, region });
-    }
-
-    fn clear_stretch_seen(&self, key: &StretchKey) {
-        self.stretch_seen.borrow_mut().retain(|k| k != key);
     }
 
     /// Registers a rendered body: `sound` at `variant`, the region stretched
@@ -328,8 +330,7 @@ impl SampleCatalog {
         duration_secs: f64,
     ) {
         let key = StretchKey::new(sound, variant, ratio, region);
-        self.clear_stretch_seen(&key);
-        self.stretched.borrow_mut().insert(
+        self.sync_stretch(
             key,
             StretchState::Ready(SampleMeta {
                 id,
@@ -352,17 +353,15 @@ impl SampleCatalog {
         state: u32,
     ) {
         let key = StretchKey::new(sound, variant, ratio, region);
-        self.clear_stretch_seen(&key);
-        let mut stretched = self.stretched.borrow_mut();
         match state {
-            1 => {
-                stretched.insert(key, StretchState::Loading);
-            }
+            1 => self.sync_stretch(key, StretchState::Loading),
             3 => {
-                stretched.insert(key, StretchState::Failed);
+                if let Some(body) = self.stretched.get_mut().get_mut(&key) {
+                    body.state = StretchState::Failed;
+                }
             }
             _ => {
-                stretched.remove(&key);
+                self.stretched.get_mut().remove(&key);
             }
         }
     }
@@ -371,8 +370,10 @@ impl SampleCatalog {
 impl SampleCatalog {
     /// The resolution of an already known derived body, if there is one.
     fn stretched_resolution(&self, key: &StretchKey, transpose: f64) -> Option<SampleResolution> {
-        let state = *self.stretched.borrow().get(key)?;
-        Some(match state {
+        let mut stretched = self.stretched.borrow_mut();
+        let body = stretched.get_mut(key)?;
+        body.used_by_score = true;
+        Some(match body.state {
             StretchState::Ready(meta) => SampleResolution::Found {
                 id: meta.id,
                 transpose: transpose + meta.transpose,
@@ -387,14 +388,25 @@ impl SampleCatalog {
     }
 
     /// Queues a derived body for the host and keeps this onset waiting.
-    fn ask_stretch(&self, key: StretchKey, ratio: f32, region: Region) -> SampleResolution {
-        if self.stretched.borrow().len() >= MAX_TIME_STRETCH_VARIANTS {
+    fn ask_stretch(&self, key: StretchKey) -> SampleResolution {
+        let mut stretched = self.stretched.borrow_mut();
+        if stretched.len() >= MAX_TIME_STRETCH_VARIANTS
+            && stretched
+                .extract_if(|_, body| !body.used_by_score || body.state == StretchState::Failed)
+                .next()
+                .is_none()
+        {
             return SampleResolution::Failed;
         }
-        self.stretched
-            .borrow_mut()
-            .insert(key.clone(), StretchState::Loading);
-        self.stretch_missing(key, ratio, region);
+        // The catalog keeps the key after the host drains the request queue.
+        stretched.insert(
+            key.clone(),
+            CachedStretch {
+                state: StretchState::Loading,
+                used_by_score: true,
+            },
+        );
+        self.stretch_requests.borrow_mut().push(key);
         SampleResolution::Loading
     }
 }
@@ -482,11 +494,11 @@ impl SampleLookup for SampleCatalog {
                 0
             };
             if sound == "bd" && raw_index == 0 {
-                let key = StretchKey::new(sound, 0, ratio, region);
+                let key = StretchKey::new(sound, BUNDLED_STRETCH_VARIANT, ratio, region);
                 if let Some(resolution) = self.stretched_resolution(&key, midi - 36.0) {
                     return resolution;
                 }
-                return self.ask_stretch(key, ratio, region);
+                return self.ask_stretch(key);
             }
             return SampleResolution::Unknown;
         };
@@ -513,7 +525,7 @@ impl SampleLookup for SampleCatalog {
                 return SampleResolution::Unknown;
             }
         }
-        self.ask_stretch(key, ratio, region)
+        self.ask_stretch(key)
     }
 
     fn note_range(&self, sound: &str, index: f64) -> Option<(f64, f64)> {
@@ -654,14 +666,6 @@ mod tests {
         let mut cat = SampleCatalog::default();
         cat.set_note_keys("piano", vec![21.0, 48.0, 57.0, 60.0]);
         cat.set_variant_count("bd", 4);
-        let ready_meta = |id| SampleMeta {
-            id: SampleId(id),
-            duration_secs: 1.0,
-            transpose: 0.0,
-            loop_secs: None,
-            envelope_peak: 1.0,
-            soundfont: false,
-        };
         cat.register_ready("piano", 2, ready_meta(20));
         cat.register_ready("bd", 0, ready_meta(21));
 
@@ -688,6 +692,17 @@ mod tests {
         );
     }
 
+    fn ready_meta(id: u32) -> SampleMeta {
+        SampleMeta {
+            id: SampleId(id),
+            duration_secs: 1.0,
+            transpose: 0.0,
+            loop_secs: None,
+            envelope_peak: 1.0,
+            soundfont: false,
+        }
+    }
+
     fn catalog_with_source() -> SampleCatalog {
         let mut cat = SampleCatalog::default();
         cat.set_variant_count("pad", 1);
@@ -709,6 +724,11 @@ mod tests {
     #[test]
     fn time_stretch_asks_once_and_plays_the_body_the_host_registers() {
         let mut cat = catalog_with_source();
+        // The other worker has already filled this catalog with its own sounds.
+        for variant in 0..MAX_TIME_STRETCH_VARIANTS as u32 {
+            cat.register_stretched_ready("kit", variant, 2.0, (0.0, 1.0), SampleId(8), 1.0);
+        }
+        cat.register_stretched_ready("pad", 0, 2.0, (0.0, 1.0), SampleId(9), 4.0);
         let asked = cat.time_stretch("pad", 0.0, 36.0, (0.0, 1.0), 2.0);
         assert!(matches!(asked, SampleResolution::Loading));
         assert_eq!(cat.take_requests_json(), "[[\"pad\",0,2,0,1]]");
@@ -771,12 +791,25 @@ mod tests {
             cat.time_stretch("bd", 0.0, 36.0, (0.0, 1.0), 2.0),
             SampleResolution::Loading
         ));
-        assert_eq!(cat.take_requests_json(), "[[\"bd\",0,2,0,1]]");
-        cat.register_stretched_ready("bd", 0, 2.0, (0.0, 1.0), SampleId(9), 0.6);
+        assert_eq!(cat.take_requests_json(), "[[\"bd\",4294967295,2,0,1]]");
+        cat.register_stretched_ready(
+            "bd",
+            BUNDLED_STRETCH_VARIANT,
+            2.0,
+            (0.0, 1.0),
+            SampleId(9),
+            0.6,
+        );
         assert!(matches!(
             cat.time_stretch("bd", 0.0, 36.0, (0.0, 1.0), 2.0),
             SampleResolution::Found { id, .. } if id == SampleId(9)
         ));
+        cat.register_ready("bd", 0, ready_meta(10));
+        assert!(matches!(
+            cat.time_stretch("bd", 0.0, 36.0, (0.0, 1.0), 2.0),
+            SampleResolution::Loading
+        ));
+        assert_eq!(cat.take_requests_json(), r#"[["bd",0,2,0,1]]"#);
     }
 
     #[test]
