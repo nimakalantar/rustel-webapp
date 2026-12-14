@@ -70,8 +70,10 @@ import {
   wordsValue,
 } from "./bridge.ts";
 import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
-import { decoder, SampleManager } from "./samples.ts";
+import { createSampleCatalog, decoder } from "./sample-catalog.ts";
+import type { SampleManager, SampleManagerCallbacks, StretchPcm } from "./samples.ts";
 import { getLoadedScalesJson, loadScalesJson } from "./scales.ts";
+import type { StretchReply, ToStretch } from "./stretch-worker.ts";
 import type { FromWorker, SliderBindings, ToWorker } from "./worker.ts";
 import type { FromWorklet, ToWorklet, WorkletOptions } from "./worklet.ts";
 
@@ -85,7 +87,7 @@ let ready = false;
 let sPair!: Opened;
 let sNode!: AudioWorkletNode;
 let sBridge!: Bridge;
-let sSamples: SampleManager | undefined;
+let sSamples: ReturnType<typeof liveSampleBank> | undefined;
 let sSliders: SliderBindings = {};
 let sMixer!: Int32Array;
 let sAudioTap = false;
@@ -93,10 +95,35 @@ let sStereoTap = false;
 let halted = false;
 let scoreOp = 0;
 let offlineSeq = 0;
+let stretchWorker: Worker | undefined;
+let stretchSeq = 0;
+let pendingStretch: { id: number; finish: (pcm: StretchPcm | null) => void } | undefined;
+
+function closeStretchWorker(): void {
+  stretchWorker?.terminate();
+  stretchWorker = undefined;
+  pendingStretch?.finish(null);
+}
+
+function openStretchWorker(module: WebAssembly.Module): Worker {
+  if (stretchWorker !== undefined) return stretchWorker;
+  const worker = new Worker(engineUrl(`stretch-worker.js?${BOOT_NONCE}`), { type: "module" });
+  worker.onmessage = ({ data }: MessageEvent<StretchReply>) => {
+    if (pendingStretch?.id === data.id) pendingStretch.finish(data.body);
+  };
+  worker.onerror = () => {
+    if (worker === stretchWorker) closeStretchWorker();
+  };
+  worker.postMessage({ type: "init", module } satisfies ToStretch);
+  stretchWorker = worker;
+  return worker;
+}
+
 const sReplays = new Map<string, Extract<ToWorker, { type: "sl" }>>();
 const lReplays = new Map<string, Extract<ToWorker, { type: "lane" }>>();
 let abortPort: ((err: Error) => void) | undefined;
 let wakePump: (() => void) | undefined;
+const offlineCatalog = createSampleCatalog();
 let catalogMgr: SampleManager | undefined;
 let hiddenAt = 0;
 let staleAudio = false;
@@ -175,6 +202,24 @@ function scoreNeedsNamedScales(text: string): boolean {
   return /\btune\s*\(/.test(text);
 }
 
+// Only a sample request needs the bank and its decoders.
+function liveSampleBank(callbacks: SampleManagerCallbacks) {
+  let current: SampleManager | undefined;
+  const catalog = createSampleCatalog(callbacks.notifyWorkersVariantsBatch);
+  return {
+    catalog,
+    get current() {
+      return current;
+    },
+    async load() {
+      if (current) return current;
+      const { SampleManager } = await import("./samples.ts");
+      current ??= new SampleManager(callbacks, catalog);
+      return current;
+    },
+  };
+}
+
 async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   if (!crossOriginIsolated) {
     throw new Error("Cross-origin isolation required.");
@@ -187,37 +232,40 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
 
   let nodeRef: AudioWorkletNode | undefined;
   let pairRef: Opened | undefined;
-  let commitWaiter: ((ok: boolean) => void) | undefined;
+  let commitWaiter: { sequence: number; finish: (ok: boolean) => void } | undefined;
+  let commitSequence = 0;
+  let bankGeneration = 0;
 
   const bcast = (msg: ToWorker) => pairRef?.bc(msg);
   const postW = (msg: ToWorklet) => nodeRef?.port.postMessage(msg);
 
   let installChain: Promise<unknown> = Promise.resolve();
-  const samples = new SampleManager({
+  const samples = liveSampleBank({
     decode: (bytes) => context.decodeAudioData(bytes),
     targetSampleRate: context.sampleRate,
     installToWorklet(id, sampleRate, channels, pcm, chunkSize) {
+      const generation = bankGeneration;
       const job = async (): Promise<boolean> => {
-        if (!nodeRef || context !== startedCtx) return false;
+        if (!nodeRef || context !== startedCtx || generation !== bankGeneration) return false;
         postW({ type: "sb", id, sr: sampleRate, ch: channels, n: pcm.length });
         const direct =
           pcm.length <= chunkSize && !pcm.byteOffset && pcm.byteLength === pcm.buffer.byteLength;
         for (let o = 0; o < pcm.length; o += chunkSize) {
           if (o > 0) await new Promise((r) => setTimeout(r, 4));
-          if (context !== startedCtx) return false;
+          if (context !== startedCtx || generation !== bankGeneration) return false;
           const chunk = direct ? pcm : pcm.slice(o, o + chunkSize);
           nodeRef.port.postMessage({ type: "sc", id, o, d: chunk }, [chunk.buffer]);
         }
         return new Promise<boolean>((resolve) => {
-          commitWaiter?.(false);
-          const done = (ok: boolean) => {
+          const sequence = ++commitSequence;
+          const finish = (ok: boolean) => {
             clearTimeout(timer);
-            if (commitWaiter === done) commitWaiter = undefined;
+            commitWaiter = undefined;
             resolve(ok);
           };
-          const timer = setTimeout(() => done(false), 8000);
-          commitWaiter = done;
-          postW({ type: "sk", id });
+          const timer = setTimeout(() => finish(false), 8000);
+          commitWaiter = { sequence, finish };
+          postW({ type: "sk", id, sequence });
         });
       };
       const p = installChain.then(job, job);
@@ -225,14 +273,44 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
       return p;
     },
     evictFromWorklet: (id) => postW({ type: "sx", id }),
+    async stretchInWorker(job) {
+      const generation = bankGeneration;
+      if (context !== startedCtx) return null;
+      const module = await getMod("stretch.wasm");
+      if (context !== startedCtx || generation !== bankGeneration) return null;
+      const worker = openStretchWorker(module);
+      return new Promise<StretchPcm | null>((resolve) => {
+        const id = ++stretchSeq;
+        const finish = (pcm: StretchPcm | null): void => {
+          clearTimeout(timer);
+          pendingStretch = undefined;
+          resolve(pcm);
+        };
+        const timer = setTimeout(closeStretchWorker, 60_000);
+        pendingStretch = { id, finish };
+        try {
+          worker.postMessage(
+            { ...job, type: "stretch", id } satisfies ToStretch,
+            job.pcm ? [job.pcm.buffer] : [],
+          );
+        } catch {
+          finish(null);
+        }
+      });
+    },
     clearWorkletSamples() {
-      commitWaiter?.(false);
+      bankGeneration += 1;
+      commitWaiter?.finish(false);
+      if (context === startedCtx) closeStretchWorker();
       postW({ type: "sa" });
       bcast({ type: "cs" });
     },
     notifyWorkersVariantsBatch: (e) => bcast({ type: "vb", e }),
     notifyWorkersReady: (m) => bcast({ type: "sr", m }),
     notifyWorkersFontReady: (m) => bcast({ type: "fr", m }),
+    notifyWorkersStretchReady: (m) => bcast({ type: "xs", m }),
+    notifyWorkersStretchState: (sound, variant, ratio, begin, end, state) =>
+      bcast({ type: "xs2", sound, variant, ratio, begin, end, state }),
     notifyWorkersState: (sound, variant, state) => bcast({ type: "ss", sound, variant, state }),
     onStatus: (sound, variant, state, detail) =>
       send({ type: "sampleStatus", sound, variant, state, detail }),
@@ -240,6 +318,9 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
       send({ type: "sampleWaveform", sound, variant, peaks, durationSecs }),
   });
 
+  const sampleError = (error: unknown) => {
+    if (context === startedCtx) send({ type: "fatal", error: errText(error) });
+  };
   const [pair, dspModule] = await Promise.all([
     openPair({
       e: engine,
@@ -247,15 +328,23 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
       sr: context.sampleRate,
       first,
       send,
-      onSs: (specs) => void samples.registerSpecs(specs),
-      onSr: samples.requestBatch,
+      onSs: (specs) => void samples.catalog.registerSpecs(specs).catch(sampleError),
+      onSr: (items) =>
+        void samples
+          .load()
+          .then((bank) => bank.requestBatch(items))
+          .catch(sampleError),
       onSb(bindings) {
         sSliders = bindings;
       },
       onWs(postToOne) {
         const scales = getLoadedScalesJson();
         if (scales !== null) postToOne({ type: "is", json: scales });
-        samples.syncWorker();
+        if (samples.current) samples.current.syncWorker();
+        else {
+          const counts = samples.catalog.variants();
+          if (counts.length) postToOne({ type: "vb", e: counts });
+        }
         sReplays.forEach(postToOne);
         lReplays.forEach(postToOne);
       },
@@ -287,8 +376,9 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   };
   node.port.addEventListener("message", (event: MessageEvent<FromWorklet>) => {
     const data = event.data;
-    if (data?.type === "sm") commitWaiter?.(data.ok);
-    else if (data?.type === "rec") {
+    if (data?.type === "sm") {
+      if (data.sequence === commitWaiter?.sequence) commitWaiter.finish(data.ok);
+    } else if (data?.type === "rec") {
       send({ type: "recChunk", pcm: data.pcm, sampleRate: context.sampleRate }, [data.pcm.buffer]);
     }
   });
@@ -349,6 +439,7 @@ function resetAudio(): void {
   ctxBornAt = lastQuanta = 0;
   clearTimeout(resumeWatch);
   wakePump = undefined;
+  closeStretchWorker();
   try {
     sNode?.disconnect();
     sPair?.close();
@@ -474,11 +565,15 @@ async function ensureScalesInstalled(): Promise<void> {
   }
 }
 
-function getSampleMgr(sr = startedCtx?.sampleRate ?? 48_000): SampleManager {
-  if (sSamples) return sSamples;
-  catalogMgr ??= new SampleManager({
-    decode: (b) => new OfflineAudioContext(1, 1, sr).decodeAudioData(b),
-  } as ConstructorParameters<typeof SampleManager>[0]);
+async function getSampleMgr(sr = startedCtx?.sampleRate ?? 48_000): Promise<SampleManager> {
+  if (sSamples) return sSamples.load();
+  const { SampleManager } = await import("./samples.ts");
+  catalogMgr ??= new SampleManager(
+    {
+      decode: (b) => new OfflineAudioContext(1, 1, sr).decodeAudioData(b),
+    } as ConstructorParameters<typeof SampleManager>[0],
+    offlineCatalog,
+  );
   return catalogMgr;
 }
 
@@ -511,22 +606,25 @@ async function runOfflineExport(
         const data = event.data;
         if (data.type === "on") {
           void getSampleMgr(sr)
-            .offline(data.items, data.ss)
-            .catch(() => ({ samples: [], fonts: [], variants: [] }))
-            .then((res) => {
+            .then((bank) => bank.offline(data.items, data.ss))
+            .catch(() => ({ samples: [], fonts: [], stretches: [], variants: [] }))
+            .then(async (res) => {
+              if (done) return;
+              const stretchModule = res.stretches.length ? await getMod("stretch.wasm") : undefined;
               if (done) return;
               const xfer: Transferable[] = [
                 ...res.samples.map((s) => s.pcm.buffer),
                 ...res.fonts.flatMap((f) => f.zones.map((z) => z.pcm.buffer)),
               ];
-              worker.postMessage({ type: "or", ...res } satisfies ToWorker, xfer);
-            });
+              worker.postMessage({ type: "or", ...res, stretchModule } satisfies ToWorker, xfer);
+            })
+            .catch((error) => finish(error));
           return;
         }
         finish(undefined, data);
       };
       worker.onerror = (event) => finish(new Error(event.message || "Offline worker failed."));
-      const variants = sSamples?.variants();
+      const variants = sSamples?.catalog.variants();
       const replays: ToWorker[] = [...sReplays.values(), ...lReplays.values()];
       if (variants?.length) replays.push({ type: "vb", e: variants });
       const mx = ready ? sMixer.slice() : new Int32Array(MX_LIMIT_CEILING + 1);
@@ -564,7 +662,7 @@ function fastHandle(message: ToFrame): boolean {
   switch (message.type) {
     case "audition":
       wakePump?.();
-      sSamples?.emitCachedWaveform(message.sound, message.variant ?? 0);
+      sSamples?.current?.emitCachedWaveform(message.sound, message.variant ?? 0);
       sPair.pa(message);
       return true;
     case "auditionStop":
@@ -615,10 +713,14 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
         );
         return;
       case "getSampleCatalog":
-        send({ type: "sampleCatalog", id: message.id, items: await getSampleMgr().getCatalog() });
+        send({
+          type: "sampleCatalog",
+          id: message.id,
+          items: await (sSamples?.catalog ?? offlineCatalog).entries(),
+        });
         return;
       case "clearSamples":
-        sSamples?.clearAll();
+        if (sSamples) (await sSamples.load()).clearAll();
         doneMsg(message.id);
         return;
       case "resetAudio":
@@ -699,7 +801,11 @@ async function handle(message: ToFrame, retried = false): Promise<void> {
           .catch(noop);
         break;
       case "uploadSample":
-        await sSamples?.installLocalFile(message.sound, message.variant, message.bytes);
+        await (await getSampleMgr()).installLocalFile(
+          message.sound,
+          message.variant,
+          message.bytes,
+        );
         break;
       default:
         return;

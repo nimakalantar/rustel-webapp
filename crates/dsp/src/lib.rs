@@ -17,7 +17,8 @@ use rustel_audio::{
     DecodedSample, LiveFlipAtomics, LiveScalarBackend, Ring, SAMPLE_BANK_CAPACITY, SampleId,
 };
 use rustel_web_wire::{
-    CONTROL_WORDS, MAX_ORBITS, REVERB_NEED_WORDS, WireEvent, canonical_event, unpack,
+    CONTROL_WORDS, MAX_ORBITS, MAX_SAMPLE_FLOATS, REVERB_NEED_WORDS, WireEvent, canonical_event,
+    unpack,
 };
 
 #[global_allocator]
@@ -38,7 +39,6 @@ pub const GENERATION: usize = 7;
 
 const RING_RECORDS: usize = 64;
 const DEFAULT_WEB_POLYPHONY: usize = 128;
-const MAX_SAMPLE_FLOATS: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_REVERB_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REVERB_UNUSED_BYTES: usize = 5 * 1024 * 1024;
@@ -1523,6 +1523,47 @@ pub extern "C" fn dsp_sample_clear(id: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dsp_sample_bytes() -> u32 {
     dsp().map_or(0, |dsp| dsp.sample_bytes as u32)
+}
+
+/// Frames of sample `id`, or 0 when the slot is empty.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_sample_frames(id: u32) -> u32 {
+    dsp().map_or(0, |dsp| {
+        dsp.live
+            .sample(SampleId(id))
+            .map_or(0, |sample| sample.frames() as u32)
+    })
+}
+
+/// Channels of sample `id`, or 0 when the slot is empty.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_sample_channels(id: u32) -> u32 {
+    dsp().map_or(0, |dsp| {
+        dsp.live
+            .sample(SampleId(id))
+            .map_or(0, |sample| u32::from(sample.channels()))
+    })
+}
+
+/// Sample rate of sample `id`, or 0 when the slot is empty.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_sample_rate(id: u32) -> u32 {
+    dsp().map_or(0, |dsp| {
+        dsp.live
+            .sample(SampleId(id))
+            .map_or(0, |sample| sample.sample_rate())
+    })
+}
+
+/// The interleaved PCM of sample `id`, or null when the slot is empty. The
+/// pointer stays valid until the slot is replaced or cleared.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_sample_pcm(id: u32) -> *const f32 {
+    dsp().map_or(ptr::null(), |dsp| {
+        dsp.live
+            .sample(SampleId(id))
+            .map_or(ptr::null(), |sample| sample.pcm().as_ptr())
+    })
 }
 
 #[unsafe(no_mangle)]

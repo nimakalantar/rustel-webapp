@@ -63,7 +63,7 @@ Toggle Vim mode from the toolbar or type `:w`, `:stop`, `:bpm 120`, `:cps 0.5`,
 - Web MIDI output (`.midi()`) and CC input (`midin()`).
 - Compressed URL sharing (`#z=...`), local auto-save, six themes, curated
   examples, searchable lazy-loaded reference, and sandboxed offline WAV export.
-- 1,479 of the 1,496 test scores of the engine match native rustel.
+- The conformance suite compares 1,500 test scores with native rustel.
 - Cross-origin sandbox with Worker CSP `default-src 'none'`, global lockdown,
   and standby Worker recovery on hang, trap, or death.
 
@@ -80,10 +80,10 @@ app page                   engine frame, on a second site
                            +---------------------------------------+
 ```
 
-Three wasm modules do the work: the pattern engine (864 KB), the score
-transpiler (266 KB) and the audio renderer (192 KB). The entire JS, HTML and
-CSS layer is 45 KB. Sizes are at brotli 11. Lazy assets (`scales.json.gz`,
-`reference.json`, `examples.json`) load only on demand.
+The frame loads the pattern engine, score transpiler and audio renderer at
+startup. It loads `stretch.wasm` when a live score or WAV export first uses
+`timeStretch`. Scale data, the reference and examples also load on demand.
+Run `node scripts/size.ts` after a build for the Brotli sizes of each group.
 
 [docs/design.md](docs/design.md) has the details: the parts, the recovery, the
 headers a host must send, and the limits.
@@ -94,7 +94,7 @@ headers a host must send, and the limits.
 scripts/gate
 ```
 
-The gate runs every check: the Rust tests, the type check, the 1,496 scores,
+The gate runs every check: the Rust tests, the type check, the 1,500 scores,
 the size budget, path leak checks, and silent browser tests in headless Firefox.
 Run `node scripts/browser-test.ts --browser chrome` to verify headless Chrome.
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before you change code.

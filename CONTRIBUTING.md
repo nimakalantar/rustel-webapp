@@ -3,6 +3,18 @@
 Run `scripts/gate` before each commit. The gate runs every check of the
 repository and stops at the first failure.
 
+## Size budgets
+
+Keep the production build within the limits in `size-budget.json`. If the
+extra bytes come from rustel, check whether a smaller implementation would
+also benefit other rustel users. If so, read the [rustel contribution guide](https://github.com/tzfm/rustel/blob/main/CONTRIBUTING.md)
+and open an upstream pull request. Keep its scope to the code that causes
+the size increase. Link it from the webapp pull request. Once it merges,
+update the rustel revision and measure again.
+
+Raise a limit only when no practical change in either project can meet it.
+Give the measured size and the reason in the webapp pull request.
+
 ## Tests
 
 - A simple Rust test goes inside its file, at the bottom, in

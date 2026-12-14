@@ -330,6 +330,20 @@ describe("score callback and registered body reclamation", () => {
     assert.ok(qT.count >= 12, `expected >= 12 tidal haps, got ${qT.count}`);
     assert.ok(qT.context > 0, "expected tidal mini-notation source spans");
 
+    const branch = await evaluate(
+      'tidal`if not True then s "bd" else if not False then snd (s "hh", s "sd*3") else silence`',
+    );
+    assert.equal(branch.ok, true);
+    assert.equal(queryLast(0, 1).count, 3);
+
+    const windowed = await evaluate('tidal`within (fst (0,1),1) (fast 2) (s "sd*4")`');
+    assert.equal(windowed.ok, true);
+    assert.equal(queryLast(0, 1).count, 8);
+
+    const quiet = await evaluate('tidal`do { d1 $ s "bd"; hush }`');
+    assert.equal(quiet.ok, true);
+    assert.equal(queryLast(0, 1).count, 0);
+
     const t2 = await evaluate(`
       await initTidal()
       d1(s("bd sd"))

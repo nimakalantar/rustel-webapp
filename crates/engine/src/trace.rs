@@ -436,6 +436,7 @@ mod tests {
                 duration: dur,
                 target_time: t,
                 cps: None,
+                value_show: Arc::<str>::from(""),
                 value: Value::Object(map),
                 live_controls: [0; 4],
                 ui_visuals: 0,

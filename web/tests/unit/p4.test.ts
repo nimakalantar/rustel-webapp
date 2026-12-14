@@ -37,8 +37,8 @@ import {
   packRgba32,
   VisualEngine,
 } from "../../src/app/visuals.ts";
-import { SampleManager } from "../../src/engine/samples.ts";
-import type { WidgetInfo } from "../../src/protocol.ts";
+import { type ReadyStretchMeta, SampleManager } from "../../src/engine/samples.ts";
+import { BUNDLED_STRETCH_VARIANT, type WidgetInfo } from "../../src/protocol.ts";
 
 function makeWidget(
   id: string,
@@ -1196,6 +1196,219 @@ describe("SampleManager waveform preview", () => {
       ["piano\0A0,C4,Fs4", 3],
       ["bd", 2],
     ]);
+  });
+
+  test("SampleManager renders a requested stretch in a worker from decoded source PCM", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 })) as typeof fetch;
+    try {
+      const installed: number[] = [];
+      let ask:
+        | {
+            pcm?: Float32Array;
+            ch: number;
+            sr: number;
+            begin: number;
+            end: number;
+            ratio: number;
+          }
+        | undefined;
+      let ready: ReadyStretchMeta | undefined;
+      let failed = "";
+      let sourceReady: (() => void) | undefined;
+      const source = new Promise<void>((resolve) => {
+        sourceReady = resolve;
+      });
+      const done = new Promise<void>((resolve) => {
+        const mgr = new SampleManager({
+          decode: async () =>
+            ({
+              length: 4800,
+              numberOfChannels: 1,
+              sampleRate: 48_000,
+              duration: 0.1,
+              getChannelData: () => new Float32Array(4800),
+            }) as unknown as AudioBuffer,
+          installToWorklet(id, _sr, _ch, pcm) {
+            structuredClone(pcm, { transfer: [pcm.buffer] });
+            installed.push(id);
+            return true;
+          },
+          evictFromWorklet() {},
+          clearWorkletSamples() {},
+          notifyWorkersVariantsBatch() {},
+          notifyWorkersReady() {
+            sourceReady?.();
+          },
+          notifyWorkersFontReady() {},
+          notifyWorkersState() {},
+          notifyWorkersStretchReady(meta) {
+            ready = meta;
+            resolve();
+          },
+          notifyWorkersStretchState(_s, _v, _r, _b, _e, state) {
+            failed = state;
+            resolve();
+          },
+          stretchInWorker(job) {
+            ask = job;
+            return Promise.resolve({ pcm: new Float32Array(9600), ch: 1, sr: 48_000 });
+          },
+          onStatus() {},
+        });
+        void mgr
+          .registerSpecs([
+            {
+              source: {
+                _base: "https://example.com/kit/",
+                kick: ["kick.wav"],
+              },
+            },
+          ])
+          .then(() => {
+            mgr.requestBatch([["kick", 0]]);
+            void source.then(() => mgr.requestBatch([["kick", 0, 2, 0, 1]]));
+          });
+      });
+      await done;
+      assert.equal(failed, "");
+      // The source first, then the derived body through the same installer.
+      assert.deepEqual(installed, [1, 2]);
+      assert.ok(ask !== undefined);
+      assert.equal(ask.pcm?.length, 4800);
+      assert.equal(ask.ch, 1);
+      assert.equal(ask.sr, 48_000);
+      assert.equal(ask.begin, 0);
+      assert.equal(ask.end, 1);
+      assert.equal(ask.ratio, 2);
+      assert.ok(ready !== undefined);
+      assert.equal(ready.id, 2);
+      assert.equal(ready.variant, 0);
+      assert.equal(ready.ratio, 2);
+      assert.ok(Math.abs(ready.ds - 0.2) < 1e-9, `${ready.ds}`);
+      assert.equal(ready.sr, 48_000);
+      assert.equal(ready.ch, 1);
+      assert.equal(ready.bytes, 9600 * 4);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("SampleManager stretches local uploads and refetches them when replaced", async () => {
+    const installed: number[] = [];
+    const absent: string[] = [];
+    const failed: string[] = [];
+    const resolved: (() => void)[] = [];
+    let workerCalls = 0;
+    let ready: ReadyStretchMeta | undefined;
+    const mgr = new SampleManager({
+      decode: async () =>
+        ({
+          length: 4800,
+          numberOfChannels: 1,
+          sampleRate: 48_000,
+          duration: 0.1,
+          getChannelData: () => new Float32Array(4800),
+        }) as unknown as AudioBuffer,
+      installToWorklet(id) {
+        installed.push(id);
+        return true;
+      },
+      evictFromWorklet() {},
+      clearWorkletSamples() {},
+      notifyWorkersVariantsBatch() {},
+      notifyWorkersReady() {},
+      notifyWorkersFontReady() {},
+      notifyWorkersState(_sound, _variant, state) {
+        if (state === "failed") failed.push(String(state));
+      },
+      notifyWorkersStretchReady(meta) {
+        ready = meta;
+        resolved.shift()?.();
+      },
+      notifyWorkersStretchState(_s, _v, _r, _b, _e, state) {
+        absent.push(state);
+      },
+      stretchInWorker() {
+        workerCalls += 1;
+        return Promise.resolve({
+          pcm: new Float32Array(9600 * workerCalls),
+          ch: 1,
+          sr: 48_000,
+        });
+      },
+      onStatus() {},
+    });
+    const waitForStretch = () => new Promise<void>((resolve) => resolved.push(resolve));
+
+    await mgr.installLocalFile("myloop", 0, new Uint8Array([1, 2, 3]).buffer as ArrayBuffer);
+    const first = waitForStretch();
+    mgr.requestBatch([["myloop", 0, 2, 0, 1]]);
+    await first;
+    assert.deepEqual(failed, [], "a local upload is not looked up in the catalog");
+    assert.equal(workerCalls, 1);
+    assert.equal(ready?.id, 2);
+
+    // A replacement take invalidates the body rendered from the old one.
+    await mgr.installLocalFile("myloop", 0, new Uint8Array([4, 5, 6]).buffer as ArrayBuffer);
+    assert.ok(absent.includes("absent"), "the old derived body is dismissed");
+    const second = waitForStretch();
+    mgr.requestBatch([["myloop", 0, 2, 0, 1]]);
+    await second;
+    assert.equal(workerCalls, 2, "the replacement is rendered again");
+    assert.deepEqual(failed, []);
+  });
+
+  test("SampleManager.offline collects each distinct stretch of one decoded source", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 })) as typeof fetch;
+    try {
+      let decodes = 0;
+      const mgr = new SampleManager({
+        decode: async () => {
+          decodes += 1;
+          return {
+            length: 4800,
+            numberOfChannels: 1,
+            sampleRate: 48_000,
+            duration: 0.1,
+            getChannelData: () => new Float32Array(4800),
+          } as unknown as AudioBuffer;
+        },
+        installToWorklet: () => true,
+        evictFromWorklet() {},
+        clearWorkletSamples() {},
+        notifyWorkersVariantsBatch() {},
+        notifyWorkersReady() {},
+        notifyWorkersFontReady() {},
+        notifyWorkersState() {},
+        onStatus() {},
+      });
+      await mgr.registerSpecs([
+        {
+          source: {
+            _base: "https://example.com/kit/",
+            pad: ["pad.wav"],
+          },
+        },
+      ]);
+      const out = await mgr.offline([
+        ["bd", BUNDLED_STRETCH_VARIANT, 2, 0, 1],
+        ["pad", 0, 2, 0, 1],
+        ["pad", 0, 0.5, 0.5, 1],
+      ]);
+      assert.equal(decodes, 1, "the source is decoded once");
+      assert.equal(out.samples.length, 1);
+      assert.deepEqual(out.stretches, [
+        { sound: "bd", variant: BUNDLED_STRETCH_VARIANT, ratio: 2, begin: 0, end: 1 },
+        { sound: "pad", variant: 0, ratio: 2, begin: 0, end: 1 },
+        { sound: "pad", variant: 0, ratio: 0.5, begin: 0.5, end: 1 },
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   test("SampleManager.offline replays local samples repeatedly, dedupes, clears, and caps RAM", async () => {

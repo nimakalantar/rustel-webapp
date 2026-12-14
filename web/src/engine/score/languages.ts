@@ -173,6 +173,20 @@ export function installLanguages(
   function tidalGet(name: string, env: Env): unknown {
     if (name in env) return env[name];
     if ((LANES as readonly string[]).includes(name)) return makeLane(name);
+    if (name === "True") return true;
+    if (name === "False") return false;
+    if (name === "not") return (value: unknown) => !value;
+    if (name === "fst" || name === "snd") {
+      return (pair: unknown) => {
+        if (!Array.isArray(pair)) throw new TypeError(`tidal: ${name} expects a tuple`);
+        return pair[name === "fst" ? 0 : 1];
+      };
+    }
+    if (name === "within") {
+      const within = scope.within as Fn;
+      return (start: unknown) =>
+        Array.isArray(start) && start.length === 2 ? within(...start) : within(start);
+    }
     if (name === "layer" && scope.layer === undefined) {
       return (fns: unknown) => (pat: unknown) => {
         const list = Array.isArray(fns) ? fns : [fns];
@@ -253,6 +267,7 @@ export function installLanguages(
       case "fn":
         return evalTidalBind(node[1], node[2], env, baseOffset, next);
       case "l":
+      case "t":
         return node[1].map((item) => ev(item));
       case "r": {
         const a = ev(node[1]);
@@ -272,9 +287,35 @@ export function installLanguages(
         }
         return ev(node[2], child);
       }
+      case "if":
+        return ev(node[1]) ? ev(node[2]) : ev(node[3]);
+      case "do":
+        return evalTidalStmts(node[1], cloneEnv(env), baseOffset, next);
       case "u":
         return undefined;
     }
+  }
+
+  function evalTidalStmts(
+    stmts: TidalStmtNode[],
+    env: Env,
+    offset: number | undefined,
+    depth: number,
+  ): unknown {
+    let result = silence();
+    for (const stmt of stmts) {
+      if (stmt[0] === "b") {
+        const value = evalTidalBind(stmt[2], stmt[3], env, offset, depth);
+        env[stmt[1]] = value;
+        result = value;
+      } else {
+        const expr = stmt[1];
+        const value = evalTidal(expr, env, offset, depth);
+        result =
+          expr[0] === "v" && expr[1] === "hush" && !("hush" in env) ? (value as Fn)() : value;
+      }
+    }
+    return result;
   }
 
   scope.tidal = (...args: unknown[]) => {
@@ -283,20 +324,7 @@ export function installLanguages(
     const [source, offset] = extractSource(args, "tidal");
     const parsed = parser.parseTidal(source);
     if ("err" in parsed) throw new SyntaxError(parsed.err);
-    const stmts: TidalStmtNode[] = parsed.ok;
-    let result = silence();
-    if (stmts.length === 0) return result;
-    const env = Object.create(null) as Env;
-    for (const stmt of stmts) {
-      if (stmt[0] === "b") {
-        const value = evalTidalBind(stmt[2], stmt[3], env, offset, 0);
-        env[stmt[1]] = value;
-        result = value;
-      } else {
-        result = evalTidal(stmt[1], env, offset, 0);
-      }
-    }
-    return result;
+    return evalTidalStmts(parsed.ok, Object.create(null) as Env, offset, 0);
   };
 
   scope.initTidal = () => {

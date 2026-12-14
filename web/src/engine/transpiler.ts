@@ -61,8 +61,11 @@ export type TidalExprNode =
   | ["rs", string, TidalExprNode]
   | ["fn", string[], TidalExprNode]
   | ["l", TidalExprNode[]]
+  | ["t", TidalExprNode[]]
   | ["r", TidalExprNode, TidalExprNode]
   | ["let", [string, string[], TidalExprNode][], TidalExprNode]
+  | ["if", TidalExprNode, TidalExprNode, TidalExprNode]
+  | ["do", TidalStmtNode[]]
   | ["u"];
 
 export type TidalStmtNode = ["b", string, string[], TidalExprNode] | ["e", TidalExprNode];

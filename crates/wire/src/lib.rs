@@ -5,6 +5,9 @@ use rustel_audio::{
     SampleControls, SampleHold, SampleId, StaticBiquad, SynthSource, Waveform,
 };
 
+/// Largest interleaved PCM body the web sample bank accepts.
+pub const MAX_SAMPLE_FLOATS: usize = 4 * 1024 * 1024;
+
 pub const CONTROL_WORDS: usize = 9;
 pub const MAX_ORBITS: usize = 16;
 pub const REVERB_NEED_WORDS: usize = 10;

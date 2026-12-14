@@ -10,7 +10,14 @@
 //   uninit -> offline (short-lived WAV render in sandbox, exits on completion)
 //   * -> dead         (fatal error or stopped turns)
 
-import type { FromFrame, Position, ToFrame, TraceEvent, WidgetInfo } from "../protocol.ts";
+import {
+  BUNDLED_STRETCH_VARIANT,
+  type FromFrame,
+  type Position,
+  type ToFrame,
+  type TraceEvent,
+  type WidgetInfo,
+} from "../protocol.ts";
 import {
   audioFrame,
   type Bridge,
@@ -42,13 +49,17 @@ import { createEvaluator, type Player } from "./evaluate.ts";
 import type {
   OfflineFontPcm,
   OfflineSamplePcm,
+  OfflineStretch,
   ReadyFontMeta,
   ReadySampleMeta,
+  ReadyStretchMeta,
+  SampleRequest,
 } from "./samples.ts";
 import type { PatternObject } from "./score/binding.ts";
 import { ALLOWED_GLOBALS, lockdown, requireLockdown } from "./score/lockdown.ts";
 import type { SampleSpec } from "./score/names.ts";
 import { openScoreHost, type ScoreHost } from "./score/score.ts";
+import { createStretchRenderer } from "./stretch.ts";
 import { createTranspiler, type Transpiled, type Transpiler } from "./transpiler.ts";
 
 const TURN_MS = 10;
@@ -69,6 +80,16 @@ export type ToWorker =
   | { type: "vb"; e: [string, number][] }
   | { type: "sr"; m: ReadySampleMeta }
   | { type: "fr"; m: ReadyFontMeta }
+  | { type: "xs"; m: ReadyStretchMeta }
+  | {
+      type: "xs2";
+      sound: string;
+      variant: number;
+      ratio: number;
+      begin: number;
+      end: number;
+      state: "absent" | "loading" | "failed";
+    }
   | { type: "ss"; sound: string; variant: number; state: "absent" | "loading" | "failed" }
   | { type: "cs" }
   | { type: "sl"; sliderId: string; value: number }
@@ -108,6 +129,8 @@ export type ToWorker =
       type: "or";
       samples: OfflineSamplePcm[];
       fonts: OfflineFontPcm[];
+      stretches: OfflineStretch[];
+      stretchModule?: WebAssembly.Module;
       variants: [string, number][];
     }
   | Extract<ToFrame, { type: "play" | "set" | "stop" }>;
@@ -130,8 +153,8 @@ export type FromWorker =
     }
   | { type: "traces"; events: TraceEvent[] }
   | { type: "generation"; generation: number; frame: number }
-  | { type: "sq"; items: [string, number][] }
-  | { type: "on"; ss: SampleSpec[]; items: [string, number][] }
+  | { type: "sq"; items: SampleRequest[] }
+  | { type: "on"; ss: SampleSpec[]; items: SampleRequest[] }
   | { type: "si"; count: number }
   | { type: "wavReady"; id: number; bytes: ArrayBuffer }
   | Extract<FromFrame, { type: "failed" | "fatal" }>;
@@ -166,6 +189,23 @@ interface EngineExports {
     loopEnd: number,
     hasLoop: number,
     soundfont: number,
+  ): void;
+  engine_register_stretched_sample(
+    nameLen: number,
+    variant: number,
+    ratio: number,
+    begin: number,
+    end: number,
+    id: number,
+    durationSecs: number,
+  ): void;
+  engine_set_stretched_state(
+    nameLen: number,
+    variant: number,
+    ratio: number,
+    begin: number,
+    end: number,
+    state: number,
   ): void;
   engine_begin_font(): void;
   engine_push_font_zone(
@@ -210,6 +250,10 @@ interface OfflineDspExports {
   dsp_set_limiter(flags: number, ceilingDb: number): void;
   dsp_sample_begin(id: number, sampleRate: number, channels: number, totalSamples: number): number;
   dsp_sample_commit(id: number): number;
+  dsp_sample_pcm(id: number): number;
+  dsp_sample_frames(id: number): number;
+  dsp_sample_channels(id: number): number;
+  dsp_sample_rate(id: number): number;
 }
 
 // Captured at module load before lockdown removes globals.
@@ -399,8 +443,7 @@ function turn(notifyGen = true): void {
   drainSampleRequests();
 }
 
-const takeSampleReqs = () =>
-  parseJsonBytes<[string, number][]>(engine.engine_take_sample_requests());
+const takeSampleReqs = () => parseJsonBytes<SampleRequest[]>(engine.engine_take_sample_requests());
 
 function drainSampleRequests(): void {
   const items = takeSampleReqs();
@@ -578,7 +621,11 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     new Float32Array(dsp.memory.buffer, ptr, pcm.length).set(pcm);
     return dsp.dsp_sample_commit(id) >= 0 ? id : 0;
   };
-  const fetchAndApply = async (ss: SampleSpec[], items: [string, number][]) => {
+  const installed = new Map<string, number>();
+  const stretchedBodies = new Set<string>();
+  const fontsDone = new Set<string>();
+  let renderStretch: ReturnType<typeof createStretchRenderer> | undefined;
+  const fetchAndApply = async (ss: SampleSpec[], items: SampleRequest[]) => {
     const reply = await new Promise<Extract<ToWorker, { type: "or" }>>((resolve) => {
       offlineWaiter = resolve;
       send({ type: "on", ss, items });
@@ -586,30 +633,71 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     if (reply.variants.length > 0) {
       await handle({ type: "vb", e: reply.variants });
     }
+    let installedNow = 0;
     for (const s of reply.samples) {
+      const key = `${s.sound}:${s.variant}`;
+      if (installed.has(key)) continue;
       const id = installPcm(s.sr, s.ch, s.pcm);
-      if (id > 0) await handle({ type: "sr", m: { ...s, id, bytes: 0 } });
+      if (id > 0) {
+        installed.set(key, id);
+        installedNow += 1;
+        await handle({ type: "sr", m: { ...s, id, bytes: 0 } });
+      }
     }
     for (const f of reply.fonts) {
+      const key = `${f.sound}:${f.variant}`;
+      if (fontsDone.has(key)) continue;
       const zones = f.zones
         .map((z) => ({ ...z, id: installPcm(z.sr, z.ch, z.pcm) }))
         .filter((z) => z.id > 0);
-      if (zones.length > 0) await handle({ type: "fr", m: { ...f, zones } });
+      if (zones.length > 0) {
+        fontsDone.add(key);
+        installedNow += 1;
+        await handle({ type: "fr", m: { ...f, zones } });
+      }
     }
-    return reply;
+    if (reply.stretchModule) renderStretch ??= createStretchRenderer(reply.stretchModule);
+    for (const st of reply.stretches) {
+      const key = `${st.sound}:${st.variant}#${st.ratio}:${st.begin}:${st.end}`;
+      if (stretchedBodies.has(key)) continue;
+      // The bundled `bd` lives in slot 0 of every renderer.
+      const sourceId =
+        st.variant === BUNDLED_STRETCH_VARIANT ? 0 : installed.get(`${st.sound}:${st.variant}`);
+      if (sourceId === undefined || !renderStretch) continue;
+      const ch = dsp.dsp_sample_channels(sourceId);
+      const frames = dsp.dsp_sample_frames(sourceId);
+      const ptr = dsp.dsp_sample_pcm(sourceId);
+      if (!ptr || !frames || !ch) continue;
+      const pcm = new Float32Array(dsp.memory.buffer, ptr, frames * ch);
+      const body = renderStretch({ ...st, pcm, ch, sr: dsp.dsp_sample_rate(sourceId) }, sr);
+      if (!body) continue;
+      const id = installPcm(body.sr, body.ch, body.pcm);
+      if (!id) continue;
+      const ds = body.pcm.length / body.ch / body.sr;
+      stretchedBodies.add(key);
+      installedNow += 1;
+      await handle({
+        type: "xs",
+        m: { ...st, id, ds, sr: body.sr, ch: body.ch, bytes: body.pcm.byteLength },
+      });
+    }
+    return installedNow;
   };
 
   if (outcome.sampleSpecs.length > 0) await fetchAndApply(outcome.sampleSpecs, []);
-  for (let pass = 0; pass < 2; pass += 1) {
-    const needed: [string, number][] = [];
+  for (let pass = 0; pass < 8; pass += 1) {
+    const needed: SampleRequest[] = [];
     engine.engine_play(0);
     for (let f = 0; f < totalFrames; f += 512) {
       for (let g = 0; engine.engine_turn(f, 64) === 64 && g < 7; g += 1) {}
       const reqs = takeSampleReqs();
-      if (reqs) for (const it of reqs) if (needed.length < 96) needed.push(it);
+      if (reqs) needed.push(...reqs);
     }
     engine.engine_stop();
-    if (!needed.length || !(await fetchAndApply([], needed)).variants.length) break;
+    if (!needed.length) break;
+    // A source arrives in one pass and its stretch is asked for in the next,
+    // so keep turning while a pass installs anything new.
+    if ((await fetchAndApply([], needed)) === 0) break;
   }
 
   if (message.mx !== undefined) {
@@ -766,6 +854,32 @@ async function handle(message: ToWorker): Promise<void> {
       const m = message.m;
       engine.engine_register_sample(writeScratchStr(m.sound), m.variant, m.id, m.ds, 0, 0, 0, 0, 0);
       retryAudition(m.sound);
+      break;
+    }
+    case "xs": {
+      const m = message.m;
+      engine.engine_register_stretched_sample(
+        writeScratchStr(m.sound),
+        m.variant,
+        m.ratio,
+        m.begin,
+        m.end,
+        m.id,
+        m.ds,
+      );
+      retryAudition(m.sound);
+      break;
+    }
+    case "xs2": {
+      const code = message.state === "loading" ? 1 : message.state === "failed" ? 3 : 0;
+      engine.engine_set_stretched_state(
+        writeScratchStr(message.sound),
+        message.variant,
+        message.ratio,
+        message.begin,
+        message.end,
+        code,
+      );
       break;
     }
     case "fr": {

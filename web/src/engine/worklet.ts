@@ -79,7 +79,7 @@ export type ToWorklet =
   | { type: "a" }
   | { type: "sb"; id: number; sr: number; ch: number; n: number }
   | { type: "sc"; id: number; o: number; d: Float32Array }
-  | { type: "sk"; id: number }
+  | { type: "sk"; id: number; sequence: number }
   | { type: "sx"; id: number }
   | { type: "sa" }
   | { type: "rec"; on: boolean };
@@ -87,7 +87,7 @@ export type ToWorklet =
 export type FromWorklet =
   | { type: "c"; ok: boolean }
   | { type: "a"; count: number }
-  | { type: "sm"; id: number; ok: boolean }
+  | { type: "sm"; sequence: number; ok: boolean }
   | { type: "rec"; pcm: Float32Array };
 
 export interface WorkletOptions {
@@ -254,7 +254,7 @@ function createRenderer(
           cachedSampleBytes = dsp.dsp_sample_bytes() >>> 0;
           stagingPtr = stagingId = stagingLen = 0;
         }
-        reply({ type: "sm", id: message.id, ok });
+        reply({ type: "sm", sequence: message.sequence, ok });
         break;
       }
       case "sx":

@@ -180,6 +180,11 @@ function scoreChecks(result: Result): Check[] {
     ["the hostile score found no trick", found(result.tricks).length === 0],
     ["the test server saw 0 canary requests", result.canary === 0],
     ["the sound goes on after the hostile score", num(result.peakAfterProbe) > 0],
+    ["timeStretch keeps a 1 kHz tone sounding in an exported WAV", result.timeStretch === true],
+    [
+      "timeStretch renders a live score through the stretcher worker",
+      result.timeStretchLive === true,
+    ],
   ];
 }
 

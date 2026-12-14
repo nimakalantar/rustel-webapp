@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add `timeStretch` to play samples longer or shorter at the same pitch in live scores and WAV exports. Use `begin` and `end` to stretch a region.
 - Upgrade the engine crates to rustel v0.1.10 with heap-free POD `WireEvent` transfer and 2 MiB Worker stack.
 - Replace CodeMirror 6 with a zero-dependency shadow-DOM code editor with full Vim mode, active mini-notation highlights, bracket matching, and autocomplete (87% smaller editor bundle, zero runtime npm packages).
 - Add on-demand HTTPS and drag-and-drop local audio samples with a 16 MiB LRU memory cap, partitioned FFT convolution reverb, and lazy-loaded Tune.js microtonal scales.

@@ -15,6 +15,7 @@ import {
   setStop,
   turnCount,
 } from "./bridge.ts";
+import type { SampleRequest } from "./samples.ts";
 import type { SampleSpec } from "./score/names.ts";
 import type { Transpiled } from "./transpiler.ts";
 import { look, type Pulse, pulseAt } from "./watchdog.ts";
@@ -32,7 +33,7 @@ export interface Parts {
   first?: Worker;
   send: (message: FromFrame) => void;
   onSs: (specs: SampleSpec[]) => void;
-  onSr: (items: [string, number][]) => void;
+  onSr: (items: SampleRequest[]) => void;
   onSb: (bindings: SliderBindings) => void;
   onWs: (postToOne: (msg: ToWorker) => void) => void;
 }

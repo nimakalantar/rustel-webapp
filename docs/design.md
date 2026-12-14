@@ -34,7 +34,9 @@ app page (site A, 127.0.0.1)      engine frame (site B, localhost)
 The app page and the frame share messages only. The SharedArrayBuffer stays
 inside the frame. The frame compiles the three modules while the page loads and
 hands `engine.wasm` and `transpiler.wasm` to the Workers. The engine module also
-holds the score binding behind one import, `host_call`.
+holds the score binding behind one import, `host_call`. The frame loads a
+fourth module, `stretch.wasm`, on the first sample stretch. Live playback
+runs it in a separate Worker. WAV export runs it in the export Worker.
 
 The wire contract in `crates/wire` defines `WireEvent = AudioEvent<()>`, which
 is strictly `Copy` and verified at compile time to carry no owned heap pointers
@@ -130,10 +132,10 @@ fetches and keeps `style-src 'self'` strict.
 scripts/gate
 ```
 
-The gate runs `rustfmt`, host and wasm32 `clippy`, workspace tests, all three
-wasm builds, wasm import and path leak checks (`/home/` and `/Users/`), wasm
-smoke, transpiler equivalence over 1,496 scores, `npm ci`, Biome, TypeScript,
-unit tests, 1,496-score conformance, production build, brotli-11 size budget,
+The gate runs `rustfmt`, host and wasm32 `clippy`, workspace tests, all four
+wasm builds, wasm import and local path checks, wasm
+smoke, transpiler equivalence over 1,500 scores, `npm ci`, Biome, TypeScript,
+unit tests, score conformance, production build, brotli-11 size budget,
 dist path leak checks, and headless Firefox browser tests (scores, editor, Vim,
 sliders, reverb, hostile probe, closed Worker policy, and standby recovery).
 Pass `--browser chrome` to `scripts/browser-test.ts` to run the same browser

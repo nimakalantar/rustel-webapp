@@ -1,5 +1,8 @@
 // Messages between the app page and the engine frame, plus the scripted bench handle.
 
+/** Stretch-only wire value for the built-in kick. Catalog indices are below the u32 variant count. */
+export const BUNDLED_STRETCH_VARIANT = 0xffff_ffff;
+
 /** A place in the score text. Both numbers count from 1, column in UTF-16 code units. */
 export interface Position {
   line: number;
