@@ -242,6 +242,9 @@ interface OfflineDspExports {
   dsp_sample_begin(id: number, sampleRate: number, channels: number, totalSamples: number): number;
   dsp_sample_commit(id: number): number;
   dsp_sample_stretch(src: number, dst: number, begin: number, end: number, ratio: number): number;
+  dsp_sample_frames(id: number): number;
+  dsp_sample_channels(id: number): number;
+  dsp_sample_rate(id: number): number;
 }
 
 // Captured at module load before lockdown removes globals.
@@ -610,6 +613,8 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     return dsp.dsp_sample_commit(id) >= 0 ? id : 0;
   };
   const installed = new Map<string, number>();
+  const stretchedBodies = new Set<string>();
+  const fontsDone = new Set<string>();
   const fetchAndApply = async (ss: SampleSpec[], items: SampleRequest[]) => {
     const reply = await new Promise<Extract<ToWorker, { type: "or" }>>((resolve) => {
       offlineWaiter = resolve;
@@ -618,38 +623,57 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
     if (reply.variants.length > 0) {
       await handle({ type: "vb", e: reply.variants });
     }
+    let installedNow = 0;
     for (const s of reply.samples) {
+      const key = `${s.sound}:${s.variant}`;
+      if (installed.has(key)) continue;
       const id = installPcm(s.sr, s.ch, s.pcm);
       if (id > 0) {
-        installed.set(`${s.sound}:${s.variant}`, id);
+        installed.set(key, id);
+        installedNow += 1;
         await handle({ type: "sr", m: { ...s, id, bytes: 0 } });
       }
     }
     for (const f of reply.fonts) {
+      const key = `${f.sound}:${f.variant}`;
+      if (fontsDone.has(key)) continue;
       const zones = f.zones
         .map((z) => ({ ...z, id: installPcm(z.sr, z.ch, z.pcm) }))
         .filter((z) => z.id > 0);
-      if (zones.length > 0) await handle({ type: "fr", m: { ...f, zones } });
+      if (zones.length > 0) {
+        fontsDone.add(key);
+        installedNow += 1;
+        await handle({ type: "fr", m: { ...f, zones } });
+      }
     }
     for (const st of reply.stretches) {
-      const sourceId = installed.get(`${st.sound}:${st.variant}`);
+      const key = `${st.sound}:${st.variant}#${st.ratio}:${st.begin}:${st.end}`;
+      if (stretchedBodies.has(key)) continue;
+      // The bundled `bd` lives in slot 0 of every renderer.
+      const sourceId =
+        installed.get(`${st.sound}:${st.variant}`) ??
+        (st.sound === "bd" && st.variant === 0 ? 0 : undefined);
       if (sourceId === undefined) continue;
-      const source = reply.samples.find((s) => s.sound === st.sound && s.variant === st.variant);
       const id = nextSlot++;
       if (id > 2047) continue;
       const bytes = dsp.dsp_sample_stretch(sourceId, id, st.begin, st.end, st.ratio);
       if (bytes <= 0) continue;
-      const ds = (source?.ds ?? 0) * (st.end - st.begin) * st.ratio;
+      const frames = dsp.dsp_sample_frames(id);
+      const ch = dsp.dsp_sample_channels(id);
+      const rate = dsp.dsp_sample_rate(id);
+      const ds = ch > 0 && rate > 0 ? frames / ch / rate : 0;
+      stretchedBodies.add(key);
+      installedNow += 1;
       await handle({
         type: "xs",
-        m: { ...st, id, ds, sr, ch: source?.ch ?? 1, bytes },
+        m: { ...st, id, ds, sr: rate || sr, ch, bytes },
       });
     }
-    return reply;
+    return { reply, installedNow };
   };
 
   if (outcome.sampleSpecs.length > 0) await fetchAndApply(outcome.sampleSpecs, []);
-  for (let pass = 0; pass < 2; pass += 1) {
+  for (let pass = 0; pass < 8; pass += 1) {
     const needed: SampleRequest[] = [];
     engine.engine_play(0);
     for (let f = 0; f < totalFrames; f += 512) {
@@ -658,7 +682,10 @@ async function renderOfflineWav(message: Extract<ToWorker, { type: "ow" }>): Pro
       if (reqs) for (const it of reqs) if (needed.length < 96) needed.push(it);
     }
     engine.engine_stop();
-    if (!needed.length || !(await fetchAndApply([], needed)).variants.length) break;
+    if (!needed.length) break;
+    // A source arrives in one pass and its stretch is asked for in the next,
+    // so keep turning while a pass installs anything new.
+    if ((await fetchAndApply([], needed)).installedNow === 0) break;
   }
 
   if (message.mx !== undefined) {

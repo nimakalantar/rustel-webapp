@@ -239,6 +239,8 @@ export interface Bench {
   telemetry(): Telemetry | null;
   recovery(): Recovered | null;
   allocations(): Promise<number>;
+  uploadSample(name: string, bytes: ArrayBuffer): Promise<void>;
+  exportWav(text: string, seconds: number): Promise<ArrayBuffer>;
 }
 
 declare global {

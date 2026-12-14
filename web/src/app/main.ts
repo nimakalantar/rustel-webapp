@@ -2372,5 +2372,13 @@ const bench: Bench = {
   telemetry: () => latest.get(),
   recovery: () => recovered.get(),
   allocations,
+  async uploadSample(name, bytes) {
+    await uploadSampleToEngine(name, 0, `${name}.wav`, bytes);
+  },
+  async exportWav(text, seconds) {
+    const reply = await ask((id) => ({ type: "exportWav", id, text, seconds, limiter: false }));
+    if (reply.type === "wavReady" && reply.bytes !== undefined) return reply.bytes;
+    throw new Error(reply.type === "failed" ? reply.error : "The export gave no WAV.");
+  },
 };
 window.__rustelBench = bench;

@@ -585,7 +585,7 @@ export async function bundle(options: Options): Promise<void> {
   });
   await build({
     ...common,
-    entryPoints: ["frame", "worker", "worklet"].map((name) =>
+    entryPoints: ["frame", "worker", "worklet", "stretch-worker"].map((name) =>
       join(root, `web/src/engine/${name}.ts`),
     ),
     outdir: engine,

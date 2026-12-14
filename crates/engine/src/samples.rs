@@ -368,6 +368,37 @@ impl SampleCatalog {
     }
 }
 
+impl SampleCatalog {
+    /// The resolution of an already known derived body, if there is one.
+    fn stretched_resolution(&self, key: &StretchKey, transpose: f64) -> Option<SampleResolution> {
+        let state = *self.stretched.borrow().get(key)?;
+        Some(match state {
+            StretchState::Ready(meta) => SampleResolution::Found {
+                id: meta.id,
+                transpose: transpose + meta.transpose,
+                duration_secs: meta.duration_secs,
+                loop_secs: None,
+                envelope_peak: 1.0,
+                soundfont: false,
+            },
+            StretchState::Loading => SampleResolution::Loading,
+            StretchState::Failed => SampleResolution::Failed,
+        })
+    }
+
+    /// Queues a derived body for the host and keeps this onset waiting.
+    fn ask_stretch(&self, key: StretchKey, ratio: f32, region: Region) -> SampleResolution {
+        if self.stretched.borrow().len() >= MAX_TIME_STRETCH_VARIANTS {
+            return SampleResolution::Failed;
+        }
+        self.stretched
+            .borrow_mut()
+            .insert(key.clone(), StretchState::Loading);
+        self.stretch_missing(key, ratio, region);
+        SampleResolution::Loading
+    }
+}
+
 impl SampleLookup for SampleCatalog {
     fn resolve(&self, sound: &str, index: f64, midi: f64) -> SampleResolution {
         let raw_index = if index.is_finite() && index >= 0.0 {
@@ -443,25 +474,28 @@ impl SampleLookup for SampleCatalog {
             return SampleResolution::Failed;
         };
         let Some(entry) = self.sounds.get(sound) else {
+            // The bundled `bd` plays from slot 0 before a sample pack loads,
+            // so a stretch of it uses that same source.
+            let raw_index = if index.is_finite() && index >= 0.0 {
+                (index + 0.5).floor() as u32
+            } else {
+                0
+            };
+            if sound == "bd" && raw_index == 0 {
+                let key = StretchKey::new(sound, 0, ratio, region);
+                if let Some(resolution) = self.stretched_resolution(&key, midi - 36.0) {
+                    return resolution;
+                }
+                return self.ask_stretch(key, ratio, region);
+            }
             return SampleResolution::Unknown;
         };
         let Some((variant, transpose)) = select_variant(entry, index, midi) else {
             return SampleResolution::Failed;
         };
         let key = StretchKey::new(sound, variant, ratio, region);
-        if let Some(state) = self.stretched.borrow().get(&key) {
-            return match state {
-                StretchState::Ready(meta) => SampleResolution::Found {
-                    id: meta.id,
-                    transpose: transpose + meta.transpose,
-                    duration_secs: meta.duration_secs,
-                    loop_secs: None,
-                    envelope_peak: 1.0,
-                    soundfont: false,
-                },
-                StretchState::Loading => SampleResolution::Loading,
-                StretchState::Failed => SampleResolution::Failed,
-            };
+        if let Some(resolution) = self.stretched_resolution(&key, transpose) {
+            return resolution;
         }
         // The source body must be in a slot before the host can render the
         // region of it. A font zone is one recorded note per key: the voice
@@ -479,14 +513,7 @@ impl SampleLookup for SampleCatalog {
                 return SampleResolution::Unknown;
             }
         }
-        if self.stretched.borrow().len() >= MAX_TIME_STRETCH_VARIANTS {
-            return SampleResolution::Failed;
-        }
-        self.stretched
-            .borrow_mut()
-            .insert(key.clone(), StretchState::Loading);
-        self.stretch_missing(key, ratio, region);
-        SampleResolution::Loading
+        self.ask_stretch(key, ratio, region)
     }
 
     fn note_range(&self, sound: &str, index: f64) -> Option<(f64, f64)> {
@@ -735,6 +762,21 @@ mod tests {
             SampleResolution::Loading
         ));
         assert_eq!(cat.take_requests_json(), "[[\"pad\",0,2,0,1]]");
+    }
+
+    #[test]
+    fn the_bundled_bd_stretches_before_a_pack_loads() {
+        let mut cat = SampleCatalog::default();
+        assert!(matches!(
+            cat.time_stretch("bd", 0.0, 36.0, (0.0, 1.0), 2.0),
+            SampleResolution::Loading
+        ));
+        assert_eq!(cat.take_requests_json(), "[[\"bd\",0,2,0,1]]");
+        cat.register_stretched_ready("bd", 0, 2.0, (0.0, 1.0), SampleId(9), 0.6);
+        assert!(matches!(
+            cat.time_stretch("bd", 0.0, 36.0, (0.0, 1.0), 2.0),
+            SampleResolution::Found { id, .. } if id == SampleId(9)
+        ));
     }
 
     #[test]

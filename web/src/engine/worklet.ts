@@ -80,7 +80,6 @@ export type ToWorklet =
   | { type: "sb"; id: number; sr: number; ch: number; n: number }
   | { type: "sc"; id: number; o: number; d: Float32Array }
   | { type: "sk"; id: number }
-  | { type: "st"; id: number; src: number; begin: number; end: number; ratio: number }
   | { type: "sx"; id: number }
   | { type: "sa" }
   | { type: "rec"; on: boolean };
@@ -89,7 +88,6 @@ export type FromWorklet =
   | { type: "c"; ok: boolean }
   | { type: "a"; count: number }
   | { type: "sm"; id: number; ok: boolean }
-  | { type: "sd"; id: number; ok: boolean; bytes: number }
   | { type: "rec"; pcm: Float32Array };
 
 export interface WorkletOptions {
@@ -108,7 +106,6 @@ interface DspExports {
   dsp_reverb_bytes(): number;
   dsp_sample_begin(id: number, sampleRate: number, channels: number, totalSamples: number): number;
   dsp_sample_commit(id: number): number;
-  dsp_sample_stretch(src: number, dst: number, begin: number, end: number, ratio: number): number;
   dsp_sample_clear(id: number): number;
   dsp_sample_bytes(): number;
   dsp_set_live_control(bindingLo: number, bindingHi: number, value: number, smooth: number): void;
@@ -258,24 +255,6 @@ function createRenderer(
           stagingPtr = stagingId = stagingLen = 0;
         }
         reply({ type: "sm", id: message.id, ok });
-        break;
-      }
-      case "st": {
-        const bytes = dsp.dsp_sample_stretch(
-          message.src,
-          message.id,
-          message.begin,
-          message.end,
-          message.ratio,
-        );
-        ensureViews();
-        cachedSampleBytes = dsp.dsp_sample_bytes() >>> 0;
-        reply({
-          type: "sd",
-          id: message.id,
-          ok: bytes > 0,
-          bytes: bytes > 0 ? bytes : 0,
-        });
         break;
       }
       case "sx":

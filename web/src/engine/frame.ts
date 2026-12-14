@@ -70,7 +70,7 @@ import {
   wordsValue,
 } from "./bridge.ts";
 import { BOOT_NONCE, engineUrl, type Opened, openPair, spawnWorker } from "./pair.ts";
-import { decoder, SampleManager } from "./samples.ts";
+import { decoder, SampleManager, type StretchPcm } from "./samples.ts";
 import { getLoadedScalesJson, loadScalesJson } from "./scales.ts";
 import type { FromWorker, SliderBindings, ToWorker } from "./worker.ts";
 import type { FromWorklet, ToWorklet, WorkletOptions } from "./worklet.ts";
@@ -93,6 +93,60 @@ let sStereoTap = false;
 let halted = false;
 let scoreOp = 0;
 let offlineSeq = 0;
+let stretchWorker: Worker | undefined;
+let stretchReady: Promise<Worker> | undefined;
+let stretchModule: WebAssembly.Module | undefined;
+let stretchSeq = 0;
+const stretchJobs = new Map<number, (pcm: StretchPcm | null) => void>();
+let stretchChain: Promise<unknown> = Promise.resolve();
+
+interface StretchWorkerJob {
+  type: "stretch";
+  id: number;
+  pcm?: Float32Array;
+  ch: number;
+  sr: number;
+  begin: number;
+  end: number;
+  ratio: number;
+  bundled?: boolean;
+}
+
+type StretchWorkerReply =
+  | { type: "ready" }
+  | { type: "stretched"; id: number; ok: boolean; pcm?: Float32Array; ch: number; sr: number };
+
+/** Opens the off-audio-thread stretcher once and reports when it is ready. */
+function openStretchWorker(module: WebAssembly.Module): Promise<Worker> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(engineUrl(`stretch-worker.js?${BOOT_NONCE}`), { type: "module" });
+    let opened = false;
+    const fail = (): void => {
+      for (const settle of stretchJobs.values()) settle(null);
+      stretchJobs.clear();
+      stretchReady = undefined;
+      stretchWorker = undefined;
+      worker.terminate();
+    };
+    worker.onmessage = (event: MessageEvent<StretchWorkerReply>) => {
+      const data = event.data;
+      if (data.type === "ready") {
+        opened = true;
+        resolve(worker);
+        return;
+      }
+      const settle = stretchJobs.get(data.id);
+      stretchJobs.delete(data.id);
+      if (data.ok && data.pcm !== undefined) settle?.({ pcm: data.pcm, ch: data.ch, sr: data.sr });
+      else settle?.(null);
+    };
+    worker.onerror = () => {
+      if (!opened) reject(new Error("The sample stretcher failed."));
+      fail();
+    };
+    worker.postMessage({ type: "init", module });
+  });
+}
 const sReplays = new Map<string, Extract<ToWorker, { type: "sl" }>>();
 const lReplays = new Map<string, Extract<ToWorker, { type: "lane" }>>();
 let abortPort: ((err: Error) => void) | undefined;
@@ -188,7 +242,6 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   let nodeRef: AudioWorkletNode | undefined;
   let pairRef: Opened | undefined;
   let commitWaiter: ((ok: boolean) => void) | undefined;
-  let stretchWaiter: ((result: { ok: boolean; bytes: number }) => void) | undefined;
 
   const bcast = (msg: ToWorker) => pairRef?.bc(msg);
   const postW = (msg: ToWorklet) => nodeRef?.port.postMessage(msg);
@@ -226,27 +279,38 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
       return p;
     },
     evictFromWorklet: (id) => postW({ type: "sx", id }),
-    stretchInWorklet(id, sourceId, begin, end, ratio) {
-      const job = (): Promise<{ ok: boolean; bytes: number }> =>
-        new Promise((resolve) => {
-          if (!nodeRef || context !== startedCtx) {
-            resolve({ ok: false, bytes: 0 });
-            return;
-          }
-          let settled = false;
-          const finish = (result: { ok: boolean; bytes: number }): void => {
-            if (settled) return;
-            settled = true;
+    stretchInWorker(job) {
+      const module = stretchModule;
+      if (module === undefined) return Promise.resolve(null);
+      const run = async (): Promise<StretchPcm | null> => {
+        stretchReady ??= openStretchWorker(module);
+        const worker = await stretchReady;
+        stretchWorker = worker;
+        return await new Promise<StretchPcm | null>((resolve) => {
+          const id = ++stretchSeq;
+          const done = (pcm: StretchPcm | null): void => {
             clearTimeout(timer);
-            if (stretchWaiter === finish) stretchWaiter = undefined;
-            resolve(result);
+            if (stretchJobs.get(id) === done) stretchJobs.delete(id);
+            resolve(pcm);
           };
-          const timer = setTimeout(() => finish({ ok: false, bytes: 0 }), 30_000);
-          stretchWaiter = finish;
-          postW({ type: "st", id, src: sourceId, begin, end, ratio });
+          const timer = setTimeout(() => done(null), 60_000);
+          stretchJobs.set(id, done);
+          const message: StretchWorkerJob = {
+            type: "stretch",
+            id,
+            pcm: job.pcm,
+            ch: job.ch,
+            sr: job.sr,
+            begin: job.begin,
+            end: job.end,
+            ratio: job.ratio,
+            bundled: job.bundled,
+          };
+          worker.postMessage(message, job.pcm === undefined ? [] : [job.pcm.buffer]);
         });
-      const p = installChain.then(job, job);
-      installChain = p;
+      };
+      const p = stretchChain.then(run, run);
+      stretchChain = p;
       return p;
     },
     clearWorkletSamples() {
@@ -291,6 +355,9 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     workletAdded,
   ]);
   pairRef = pair;
+  stretchModule = dspModule;
+  stretchReady = undefined;
+  stretchChain = Promise.resolve();
   if (context !== startedCtx) {
     pair.close();
     return;
@@ -315,7 +382,6 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   node.port.addEventListener("message", (event: MessageEvent<FromWorklet>) => {
     const data = event.data;
     if (data?.type === "sm") commitWaiter?.(data.ok);
-    else if (data?.type === "sd") stretchWaiter?.({ ok: data.ok, bytes: data.bytes });
     else if (data?.type === "rec") {
       send({ type: "recChunk", pcm: data.pcm, sampleRate: context.sampleRate }, [data.pcm.buffer]);
     }
@@ -377,6 +443,12 @@ function resetAudio(): void {
   ctxBornAt = lastQuanta = 0;
   clearTimeout(resumeWatch);
   wakePump = undefined;
+  for (const settle of stretchJobs.values()) settle(null);
+  stretchJobs.clear();
+  stretchWorker?.terminate();
+  stretchWorker = undefined;
+  stretchReady = undefined;
+  stretchChain = Promise.resolve();
   try {
     sNode?.disconnect();
     sPair?.close();

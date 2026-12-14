@@ -50,6 +50,24 @@ export interface ReadyFontMeta {
   zones: FontZoneMeta[];
 }
 
+/** A stretch the worker renders: decoded source PCM, or the bundled `bd`. */
+export interface StretchJob {
+  pcm?: Float32Array;
+  ch: number;
+  sr: number;
+  begin: number;
+  end: number;
+  ratio: number;
+  bundled?: boolean;
+}
+
+/** The PCM the stretch worker produced, ready for the sample installer. */
+export interface StretchPcm {
+  pcm: Float32Array;
+  ch: number;
+  sr: number;
+}
+
 /** A sample the engine asked for: a plain body, or a stretch of one. */
 export type SampleRequest =
   | [sound: string, variant: number]
@@ -131,13 +149,7 @@ export interface SampleManagerCallbacks {
     end: number,
     state: "absent" | "loading" | "failed",
   ) => void;
-  stretchInWorklet?: (
-    id: number,
-    sourceId: number,
-    begin: number,
-    end: number,
-    ratio: number,
-  ) => Promise<{ ok: boolean; bytes: number }>;
+  stretchInWorker?: (job: StretchJob) => Promise<StretchPcm | null>;
   notifyWorkersState(sound: string, variant: number, state: "absent" | "loading" | "failed"): void;
   onStatus(
     sound: string,
@@ -323,6 +335,7 @@ export class SampleManager {
     const readyFonts = new Map<string, ReadyFontMeta>();
     const readyStretch = new Map<string, ReadyStretchMeta>();
     const stretchStates = new Map<string, SampleSlotState>();
+    const sourceVersions = new Map<string, number>();
     const loads = new Map<string, Promise<void>>();
     const waveforms = new Map<string, [number[], number]>();
     const localNames = new Map<string, number>();
@@ -541,6 +554,32 @@ export class SampleManager {
       return key;
     };
 
+    const stretchPrefix = (sound: string, variant: number): string => `${sound}:${variant}#ts:`;
+
+    /** Drops every derived body of a source, and tells the engine it is gone. */
+    const discardStretches = (sound: string, variant: number): void => {
+      const prefix = stretchPrefix(sound, variant);
+      for (const [key, entry] of [...resident]) {
+        if (entry.stretch === undefined || !key.startsWith(prefix)) continue;
+        const { ratio, begin, end } = entry.stretch;
+        dropResident(key, entry);
+        cb.notifyWorkersStretchState?.(sound, variant, ratio, begin, end, "absent");
+      }
+      for (const key of [...readyStretch.keys()]) {
+        if (key.startsWith(prefix)) readyStretch.delete(key);
+      }
+      for (const key of [...stretchStates.keys()]) {
+        if (key.startsWith(prefix)) stretchStates.delete(key);
+      }
+    };
+
+    /** Marks a source as a new body: its old stretches no longer apply. */
+    const bumpSourceVersion = (sound: string, variant: number): void => {
+      const key = `${sound}:${variant}`;
+      sourceVersions.set(key, (sourceVersions.get(key) ?? 0) + 1);
+      discardStretches(sound, variant);
+    };
+
     const decodeOne = async (raw: ArrayBuffer) => {
       const buf = await cb.decode(raw);
       const { pcm, channels: ch } = extractInterleaved(buf);
@@ -587,6 +626,8 @@ export class SampleManager {
       const key = `${sound}:${variant}`;
       const { pcm, ch, sr, ds } = await decodeOne(raw);
       if (myEpoch !== epoch) return;
+      // A replacement body invalidates the stretches rendered from the old one.
+      bumpSourceVersion(sound, variant);
       const bytes = pcm.byteLength;
 
       // Compute compact 96-bin peak waveform BEFORE installToWorklet transfers/detaches pcm.buffer.
@@ -738,16 +779,26 @@ export class SampleManager {
       begin: number,
       end: number,
     ): Promise<void> => {
-      // A local upload is already installed under the variant the engine
-      // named; anything else resolves through the catalog first.
+      // A local upload is already known under the variant the engine named;
+      // anything else resolves through the catalog first. The bundled `bd`
+      // needs no catalog: the stretcher's own DSP carries it in slot 0.
       let variant = rawVariant;
+      let bundled = false;
       if (!readyMeta.has(`${sound}:${rawVariant}`)) {
         const src = await resolveSource(sound, rawVariant);
-        if (src === null || src[0]) {
+        if (src !== null) {
+          if (src[0]) {
+            cb.notifyWorkersStretchState?.(sound, rawVariant, ratio, begin, end, "failed");
+            return;
+          }
+          variant = src[1];
+        } else if (sound === "bd" && rawVariant === 0) {
+          variant = 0;
+          bundled = true;
+        } else {
           cb.notifyWorkersStretchState?.(sound, rawVariant, ratio, begin, end, "failed");
           return;
         }
-        variant = src[1];
       }
       const key = stretchKey(sound, variant, ratio, begin, end);
       const current = stretchStates.get(key);
@@ -759,26 +810,62 @@ export class SampleManager {
         cb.notifyWorkersStretchReady?.(existing);
         return;
       }
+      const stretch = cb.stretchInWorker;
+      if (stretch === undefined) {
+        cb.notifyWorkersStretchState?.(sound, variant, ratio, begin, end, "failed");
+        return;
+      }
       const myEpoch = epoch;
+      const version = sourceVersions.get(`${sound}:${variant}`) ?? 0;
       stretchStates.set(key, "loading");
       try {
-        await ensureLoaded(sound, rawVariant);
+        const job: StretchJob = bundled
+          ? { ch: 1, sr: cb.targetSampleRate ?? 48_000, begin, end, ratio, bundled: true }
+          : await (async () => {
+              const dk = `${sound}:${variant}`;
+              const raw = localRaw.get(dk);
+              let decoded = raw === undefined ? null : await decodeOne(raw.slice(0) as ArrayBuffer);
+              if (decoded === null) {
+                const src = await resolveSource(sound, variant);
+                if (src === null || src[0]) throw new Error("the source is not available");
+                const bytes = await fetchCapped(src[2], MAX_FETCH_BYTES);
+                decoded = await decodeOne(bytes.buffer as ArrayBuffer);
+              }
+              return {
+                pcm: decoded.pcm,
+                ch: decoded.ch,
+                sr: decoded.sr,
+                begin,
+                end,
+                ratio,
+              };
+            })();
         if (myEpoch !== epoch) return;
-        const source = readyMeta.get(`${sound}:${variant}`);
-        if (source === undefined) throw new Error("the source did not load");
+        const stretched = await stretch(job);
+        if (myEpoch !== epoch) return;
+        // A replacement body landed while the vocoder ran: this render is of
+        // the old take, so drop it and let the next ask use the new one.
+        if ((sourceVersions.get(`${sound}:${variant}`) ?? 0) !== version) {
+          stretchStates.delete(key);
+          return;
+        }
+        if (stretched === null || stretched.pcm.length === 0) {
+          throw new Error("the stretch failed");
+        }
         let id = allocateSlotId();
         while (id === null && evictOldest()) id = allocateSlotId();
         if (id === null) throw new Error("sample bank full");
-        const stretch = cb.stretchInWorklet;
-        if (stretch === undefined) throw new Error("this host has no sample stretcher");
-        const done = await stretch(id, source.id, begin, end, ratio);
-        if (myEpoch !== epoch) {
+        const bytes = stretched.pcm.byteLength;
+        const installed = await cb.installToWorklet(
+          id,
+          stretched.sr,
+          stretched.ch,
+          stretched.pcm,
+          CHUNK_FLOATS,
+        );
+        if (installed === false) {
           releaseSlotIds([id]);
-          return;
-        }
-        if (!done.ok || done.bytes <= 0) {
-          releaseSlotIds([id]);
-          throw new Error("the stretch failed");
+          throw new Error("commit failed");
         }
         const meta: ReadyStretchMeta = {
           sound,
@@ -787,10 +874,10 @@ export class SampleManager {
           begin,
           end,
           id,
-          ds: source.ds * (end - begin) * ratio,
-          sr: source.sr,
-          ch: source.ch,
-          bytes: done.bytes,
+          ds: stretched.pcm.length / stretched.ch / stretched.sr,
+          sr: stretched.sr,
+          ch: stretched.ch,
+          bytes,
         };
         readyStretch.set(key, meta);
         resident.set(key, {
@@ -798,11 +885,11 @@ export class SampleManager {
           sound,
           variant,
           ids: [id],
-          bytes: done.bytes,
+          bytes,
           t: ++tick,
           stretch: { ratio, begin, end },
         });
-        residentBytes += done.bytes;
+        residentBytes += bytes;
         stretchStates.set(key, "ready");
         cb.notifyWorkersStretchReady?.(meta);
         evictToFit(0);
@@ -860,7 +947,7 @@ export class SampleManager {
       if (specs?.length) await this.registerSpecs(specs);
       const samples: OfflineSamplePcm[] = [];
       const fonts: OfflineFontPcm[] = [];
-      const stretches: OfflineStretch[] = [];
+      const stretchSlots: (OfflineStretch | undefined)[] = new Array(items.length);
       let total = 0;
       const seen = new Set<string>();
       const seenStretches = new Set<string>();
@@ -874,39 +961,46 @@ export class SampleManager {
         if (fit(d.pcm.byteLength)) samples.push({ sound, variant, ...d });
       };
       await Promise.all(
-        items.map(async (item) => {
+        items.map(async (item, index) => {
           const [sound, rawVariant] = item;
           const stretch = isStretchRequest(item)
             ? { ratio: item[2], begin: item[3], end: item[4] }
             : undefined;
           const dk = `${sound}:${rawVariant}`;
-          if (seen.has(dk)) return;
-          seen.add(dk);
+          const first = !seen.has(dk);
+          if (first) seen.add(dk);
           try {
-            const local = localRaw.get(dk);
-            if (local) {
-              await addSample(sound, rawVariant, local.slice(0));
-            } else {
-              const src = await resolveSource(sound, rawVariant);
-              if (!src || !isAllowedSampleUrl(src[2])) return;
-              const [isFont, variant, url] = src;
-              if (isFont) {
-                if (stretch !== undefined) return;
-                const zones = await decodeFontUrl(url);
-                if (fit(sumBytes(zones))) fonts.push({ sound, variant, zones });
-                return;
+            let variant = rawVariant;
+            let isFont = false;
+            if (first) {
+              const local = localRaw.get(dk);
+              if (local) {
+                await addSample(sound, rawVariant, local.slice(0));
+              } else {
+                const src = await resolveSource(sound, rawVariant);
+                if (src !== null && isAllowedSampleUrl(src[2])) {
+                  isFont = src[0];
+                  variant = src[1];
+                  if (isFont) {
+                    const zones = await decodeFontUrl(src[2]);
+                    if (fit(sumBytes(zones))) fonts.push({ sound, variant, zones });
+                  } else {
+                    await addSample(
+                      sound,
+                      variant,
+                      (await fetchCapped(src[2], MAX_FETCH_BYTES)).buffer as ArrayBuffer,
+                    );
+                  }
+                }
               }
-              await addSample(
-                sound,
-                variant,
-                (await fetchCapped(url, MAX_FETCH_BYTES)).buffer as ArrayBuffer,
-              );
             }
-            if (stretch !== undefined) {
+            // Every distinct ratio and region is its own body, even when the
+            // source was already decoded for an earlier item in this batch.
+            if (stretch !== undefined && !isFont) {
               const k = stretchKey(sound, rawVariant, stretch.ratio, stretch.begin, stretch.end);
               if (!seenStretches.has(k)) {
                 seenStretches.add(k);
-                stretches.push({ sound, variant: rawVariant, ...stretch });
+                stretchSlots[index] = { sound, variant, ...stretch };
               }
             }
           } catch {}
@@ -915,7 +1009,7 @@ export class SampleManager {
       return {
         samples,
         fonts,
-        stretches,
+        stretches: stretchSlots.filter((s): s is OfflineStretch => s !== undefined),
         variants: specs?.length || catalog.size + gmFonts.size !== before ? allVariants() : [],
       };
     };
@@ -945,8 +1039,9 @@ export class SampleManager {
       const clean = sound.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "local";
       const v = Math.max(0, variant | 0);
       const lk = `${clean}:${v}`;
-      const raw = bytes.byteLength <= MAX_FETCH_BYTES >> 1 ? bytes.slice(0) : null;
-      await installDecoded(clean, v, bytes);
+      // Keep the bytes a later stretch has to decode again, up to the 16 MiB
+      // cap the whole local set shares.
+      const raw = bytes.byteLength <= MAX_SINGLE_BYTES ? bytes.slice(0) : null;
       if (raw) {
         const delta = raw.byteLength - (localRaw.get(lk)?.byteLength ?? 0);
         if (localRawBytes + delta <= MAX_SINGLE_BYTES) {
@@ -954,6 +1049,7 @@ export class SampleManager {
           localRaw.set(lk, raw);
         }
       }
+      await installDecoded(clean, v, bytes);
       localNames.set(clean, Math.max(localNames.get(clean) ?? 0, v + 1));
     };
 
@@ -965,6 +1061,7 @@ export class SampleManager {
         readyFonts,
         readyStretch,
         stretchStates,
+        sourceVersions,
         loads,
         waveforms,
         localNames,

@@ -203,6 +203,12 @@ export interface Result {
   violations?: Violation[];
   /** The `scores` session: the editor. */
   editor?: EditorReport;
+  /** A `timeStretch` score in an exported WAV: the stretched body sounds. */
+  timeStretch?: boolean;
+  /** A live `timeStretch` score sounds: the worker rendered and installed it. */
+  timeStretchLive?: boolean;
+  /** The peak of the same local sample played live without a stretch. */
+  timeStretchPlainPeak?: number;
 }
 
 const PLAY_MS = 2000;
@@ -210,6 +216,75 @@ const PLAY_MS = 2000;
 const bench = window.__rustelBench;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A mono 16-bit WAV tone, so a sample upload needs no network. */
+function sineWav(seconds: number, hz: number, rate: number): ArrayBuffer {
+  const frames = Math.round(seconds * rate);
+  const bytes = new ArrayBuffer(44 + frames * 2);
+  const view = new DataView(bytes);
+  const text = (offset: number, value: string): void => {
+    for (let i = 0; i < value.length; i += 1) view.setUint8(offset + i, value.charCodeAt(i));
+  };
+  text(0, "RIFF");
+  view.setUint32(4, 36 + frames * 2, true);
+  text(8, "WAVE");
+  text(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  text(36, "data");
+  view.setUint32(40, frames * 2, true);
+  for (let i = 0; i < frames; i += 1) {
+    const value = Math.sin((i * 2 * Math.PI * hz) / rate) * 0.5;
+    view.setInt16(44 + i * 2, Math.round(value * 32767), true);
+  }
+  return bytes;
+}
+
+/** The stereo PCM of an exported WAV, as a view and its sample rate. */
+function wavPcm(wav: ArrayBuffer): { view: DataView; rate: number; frames: number } {
+  const view = new DataView(wav);
+  return {
+    view,
+    rate: view.getUint32(24, true),
+    frames: (wav.byteLength - 44) / 4,
+  };
+}
+
+/** The RMS of one second of an exported WAV, over both channels. */
+function wavRms(wav: ArrayBuffer, fromSec: number, toSec: number): number {
+  const { view, rate, frames } = wavPcm(wav);
+  const start = Math.max(0, Math.floor(fromSec * rate));
+  const end = Math.min(frames, Math.floor(toSec * rate));
+  let sum = 0;
+  let count = 0;
+  for (let i = start; i < end; i += 1) {
+    const left = view.getInt16(44 + i * 4, true) / 32768;
+    const right = view.getInt16(46 + i * 4, true) / 32768;
+    sum += left * left + right * right;
+    count += 2;
+  }
+  return count === 0 ? 0 : Math.sqrt(sum / count);
+}
+
+/** The dominant frequency of the left channel over a window, by rising zero crossings. */
+function wavHz(wav: ArrayBuffer, fromSec: number, toSec: number): number {
+  const { view, rate, frames } = wavPcm(wav);
+  const start = Math.max(1, Math.floor(fromSec * rate));
+  const end = Math.min(frames, Math.floor(toSec * rate));
+  let rising = 0;
+  let previous = view.getInt16(44 + (start - 1) * 4, true);
+  for (let i = start; i < end; i += 1) {
+    const value = view.getInt16(44 + i * 4, true);
+    if (previous <= 0 && value > 0) rising += 1;
+    previous = value;
+  }
+  return end <= start ? 0 : (rising * rate) / (end - start);
+}
 
 function snapshot(): Telemetry {
   const telemetry = bench.telemetry();
@@ -1035,6 +1110,41 @@ async function scores(result: Result): Promise<void> {
   await bench.stop();
   await sleep(150);
 
+  // A local tone, stretched once to twice its length. The plain take is silent
+  // in the second second; the stretched take still sounds there, at 1 kHz.
+  let timeStretch = false;
+  let timeStretchLive = false;
+  let timeStretchPlainPeak = 0;
+  try {
+    await bench.play("silence");
+    await sleep(120);
+    await bench.stop();
+    await bench.uploadSample("stretchtest", sineWav(1, 1000, 48_000));
+    const stretched = await bench.exportWav('s("stretchtest").timeStretch(2)', 3);
+    const plain = await bench.exportWav('s("stretchtest")', 3);
+    timeStretch =
+      wavRms(stretched, 1.2, 1.9) > 0.05 &&
+      wavRms(plain, 1.2, 1.9) < 0.01 &&
+      Math.abs(wavHz(stretched, 1.2, 1.8) - 1000) < 40;
+    // The same score on the live engine: a silent voice would mean the worker
+    // never rendered the derived body.
+    await bench.play('setcps(1)\ns("stretchtest")');
+    await sleep(500);
+    timeStretchPlainPeak = await peakOver(400);
+    await bench.stop();
+    await sleep(150);
+    // One hap a second. The haps already queried while the body renders are
+    // skipped, so the first one that can use it is at 2 s.
+    await bench.play('setcps(1)\ns("stretchtest").timeStretch(2)');
+    await sleep(2400);
+    timeStretchLive = (await peakOver(700)) > 0.02;
+    await bench.stop();
+    await sleep(150);
+  } catch {
+    timeStretch = false;
+    timeStretchLive = false;
+  }
+
   const content = getComputedStyle(root.querySelector(".ed-code") as Element);
   result.editor = {
     initial,
@@ -1089,6 +1199,9 @@ async function scores(result: Result): Promise<void> {
     autoEvalOffCancelsPending,
     cmdSEvalsAndSaves,
   };
+  result.timeStretch = timeStretch;
+  result.timeStretchLive = timeStretchLive;
+  result.timeStretchPlainPeak = timeStretchPlainPeak;
 }
 
 async function closed(result: Result): Promise<void> {

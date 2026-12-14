@@ -1534,6 +1534,39 @@ pub extern "C" fn dsp_sample_stretch(src: u32, dst: u32, begin: f64, end: f64, r
     let Some(source) = dsp.live.sample(SampleId(src)) else {
         return -1;
     };
+    // Bound the render before the vocoder allocates it: a long source at a
+    // high ratio would otherwise reserve its whole output first.
+    let channels = usize::from(source.channels());
+    if channels == 0 {
+        return -1;
+    }
+    let source_frames = source.frames() as f64;
+    let from = (region.0 * source_frames).round() as usize;
+    let to = (region.1 * source_frames).round() as usize;
+    if to <= from {
+        return -1;
+    }
+    let out_frames = ((to - from) as f64 * f64::from(ratio)).round();
+    if !(1.0..=f64::from(u32::MAX)).contains(&out_frames) {
+        return -1;
+    }
+    let predicted_floats = (out_frames as usize).saturating_mul(channels);
+    if predicted_floats == 0 || predicted_floats > MAX_SAMPLE_FLOATS {
+        return -1;
+    }
+    let displaced_bytes = dsp
+        .live
+        .sample(SampleId(dst))
+        .map_or(0, |old| old.pcm_bytes());
+    let predicted_bytes = predicted_floats.saturating_mul(size_of::<f32>());
+    if dsp
+        .sample_bytes
+        .saturating_sub(displaced_bytes)
+        .saturating_add(predicted_bytes)
+        > MAX_TOTAL_SAMPLE_BYTES
+    {
+        return -1;
+    }
     let Ok(stretched) = stretched_region(source, region, ratio) else {
         return -1;
     };
@@ -1550,10 +1583,6 @@ pub extern "C" fn dsp_sample_stretch(src: u32, dst: u32, begin: f64, end: f64, r
     if added == 0 || added / size_of::<f32>() > MAX_SAMPLE_FLOATS {
         return -1;
     }
-    let displaced_bytes = dsp
-        .live
-        .sample(SampleId(dst))
-        .map_or(0, |old| old.pcm_bytes());
     if dsp
         .sample_bytes
         .saturating_sub(displaced_bytes)
@@ -1586,6 +1615,47 @@ pub extern "C" fn dsp_sample_clear(id: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dsp_sample_bytes() -> u32 {
     dsp().map_or(0, |dsp| dsp.sample_bytes as u32)
+}
+
+/// Frames of sample `id`, or 0 when the slot is empty.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_sample_frames(id: u32) -> u32 {
+    dsp().map_or(0, |dsp| {
+        dsp.live
+            .sample(SampleId(id))
+            .map_or(0, |sample| sample.frames() as u32)
+    })
+}
+
+/// Channels of sample `id`, or 0 when the slot is empty.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_sample_channels(id: u32) -> u32 {
+    dsp().map_or(0, |dsp| {
+        dsp.live
+            .sample(SampleId(id))
+            .map_or(0, |sample| u32::from(sample.channels()))
+    })
+}
+
+/// Sample rate of sample `id`, or 0 when the slot is empty.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_sample_rate(id: u32) -> u32 {
+    dsp().map_or(0, |dsp| {
+        dsp.live
+            .sample(SampleId(id))
+            .map_or(0, |sample| sample.sample_rate())
+    })
+}
+
+/// The interleaved PCM of sample `id`, or null when the slot is empty. The
+/// pointer stays valid until the slot is replaced or cleared.
+#[unsafe(no_mangle)]
+pub extern "C" fn dsp_sample_pcm(id: u32) -> *const f32 {
+    dsp().map_or(ptr::null(), |dsp| {
+        dsp.live
+            .sample(SampleId(id))
+            .map_or(ptr::null(), |sample| sample.pcm().as_ptr())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2136,6 +2206,46 @@ mod tests {
         assert_eq!(dsp_sample_stretch(9, 3, 0.0, 1.0, 2.0), -1);
         assert_eq!(dsp_sample_stretch(1, 3, 0.5, 0.5, 2.0), -1);
         assert_eq!(dsp_sample_stretch(1, 3, 0.0, 1.0, 0.0), -1);
+    }
+
+    #[test]
+    fn the_bundled_bd_stretches_and_its_pcm_reads_back() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        assert!(
+            dsp().expect("dsp live").live.sample(SampleId(0)).is_some(),
+            "init seats the bundled bd before any pack loads"
+        );
+        let bytes = dsp_sample_stretch(0, 5, 0.0, 1.0, 2.0);
+        assert!(bytes > 0, "the bundled bd stretches");
+        assert!(dsp_sample_frames(5) > 0);
+        assert_eq!(dsp_sample_channels(5), 1);
+        assert!(dsp_sample_rate(5) >= 8_000);
+        assert!(!dsp_sample_pcm(5).is_null());
+        // An empty slot reads back as nothing.
+        assert_eq!(dsp_sample_frames(2046), 0);
+        assert_eq!(dsp_sample_channels(2046), 0);
+        assert_eq!(dsp_sample_rate(2046), 0);
+        assert!(dsp_sample_pcm(2046).is_null());
+    }
+
+    #[test]
+    fn an_oversized_stretch_is_refused_before_the_vocoder_allocates_it() {
+        let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
+        // Half the per-sample ceiling, at 16x, would produce eight ceilings.
+        let frames = MAX_SAMPLE_FLOATS / 2;
+        let ptr = dsp_sample_begin(7, 48_000, 1, frames as u32);
+        assert!(!ptr.is_null());
+        assert!(dsp_sample_commit(7) >= 0);
+        let before = dsp_sample_bytes();
+        assert_eq!(dsp_sample_stretch(7, 8, 0.0, 1.0, 16.0), -1);
+        assert_eq!(
+            dsp_sample_bytes(),
+            before,
+            "nothing was allocated or installed"
+        );
+        assert_eq!(dsp_sample_frames(8), 0);
     }
 
     #[test]
