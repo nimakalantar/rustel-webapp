@@ -188,6 +188,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   let nodeRef: AudioWorkletNode | undefined;
   let pairRef: Opened | undefined;
   let commitWaiter: ((ok: boolean) => void) | undefined;
+  let stretchWaiter: ((result: { ok: boolean; bytes: number }) => void) | undefined;
 
   const bcast = (msg: ToWorker) => pairRef?.bc(msg);
   const postW = (msg: ToWorklet) => nodeRef?.port.postMessage(msg);
@@ -225,6 +226,29 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
       return p;
     },
     evictFromWorklet: (id) => postW({ type: "sx", id }),
+    stretchInWorklet(id, sourceId, begin, end, ratio) {
+      const job = (): Promise<{ ok: boolean; bytes: number }> =>
+        new Promise((resolve) => {
+          if (!nodeRef || context !== startedCtx) {
+            resolve({ ok: false, bytes: 0 });
+            return;
+          }
+          let settled = false;
+          const finish = (result: { ok: boolean; bytes: number }): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (stretchWaiter === finish) stretchWaiter = undefined;
+            resolve(result);
+          };
+          const timer = setTimeout(() => finish({ ok: false, bytes: 0 }), 30_000);
+          stretchWaiter = finish;
+          postW({ type: "st", id, src: sourceId, begin, end, ratio });
+        });
+      const p = installChain.then(job, job);
+      installChain = p;
+      return p;
+    },
     clearWorkletSamples() {
       commitWaiter?.(false);
       postW({ type: "sa" });
@@ -233,6 +257,9 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
     notifyWorkersVariantsBatch: (e) => bcast({ type: "vb", e }),
     notifyWorkersReady: (m) => bcast({ type: "sr", m }),
     notifyWorkersFontReady: (m) => bcast({ type: "fr", m }),
+    notifyWorkersStretchReady: (m) => bcast({ type: "xs", m }),
+    notifyWorkersStretchState: (sound, variant, ratio, begin, end, state) =>
+      bcast({ type: "xs2", sound, variant, ratio, begin, end, state }),
     notifyWorkersState: (sound, variant, state) => bcast({ type: "ss", sound, variant, state }),
     onStatus: (sound, variant, state, detail) =>
       send({ type: "sampleStatus", sound, variant, state, detail }),
@@ -288,6 +315,7 @@ async function bringUp(context: AudioContext, first?: Worker): Promise<void> {
   node.port.addEventListener("message", (event: MessageEvent<FromWorklet>) => {
     const data = event.data;
     if (data?.type === "sm") commitWaiter?.(data.ok);
+    else if (data?.type === "sd") stretchWaiter?.({ ok: data.ok, bytes: data.bytes });
     else if (data?.type === "rec") {
       send({ type: "recChunk", pcm: data.pcm, sampleRate: context.sampleRate }, [data.pcm.buffer]);
     }
@@ -512,7 +540,7 @@ async function runOfflineExport(
         if (data.type === "on") {
           void getSampleMgr(sr)
             .offline(data.items, data.ss)
-            .catch(() => ({ samples: [], fonts: [], variants: [] }))
+            .catch(() => ({ samples: [], fonts: [], stretches: [], variants: [] }))
             .then((res) => {
               if (done) return;
               const xfer: Transferable[] = [

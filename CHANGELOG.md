@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Upgrade the engine crates to rustel v0.1.13.
+- Add `timeStretch`: a sample plays longer or shorter with its pitch kept. The DSP renders the stretched body once when the sample loads, and the voice plays it at rate 1. A slice stretches the whole body it is cut from; a pair of `begin`/`end` values stretches that region.
 
 - Upgrade the engine crates to rustel v0.1.10 with heap-free POD `WireEvent` transfer and 2 MiB Worker stack.
 - Replace CodeMirror 6 with a zero-dependency shadow-DOM code editor with full Vim mode, active mini-notation highlights, bracket matching, and autocomplete (87% smaller editor bundle, zero runtime npm packages).

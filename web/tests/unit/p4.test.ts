@@ -37,7 +37,7 @@ import {
   packRgba32,
   VisualEngine,
 } from "../../src/app/visuals.ts";
-import { SampleManager } from "../../src/engine/samples.ts";
+import { type ReadyStretchMeta, SampleManager } from "../../src/engine/samples.ts";
 import type { WidgetInfo } from "../../src/protocol.ts";
 
 function makeWidget(
@@ -1196,6 +1196,77 @@ describe("SampleManager waveform preview", () => {
       ["piano\0A0,C4,Fs4", 3],
       ["bd", 2],
     ]);
+  });
+
+  test("SampleManager renders a requested stretch from the source slot", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 })) as typeof fetch;
+    try {
+      const installed: number[] = [];
+      let ask: { id: number; src: number; begin: number; end: number; ratio: number } | undefined;
+      let ready: ReadyStretchMeta | undefined;
+      let failed = "";
+      const done = new Promise<void>((resolve) => {
+        const mgr = new SampleManager({
+          decode: async () =>
+            ({
+              length: 4800,
+              numberOfChannels: 1,
+              sampleRate: 48_000,
+              duration: 0.1,
+              getChannelData: () => new Float32Array(4800),
+            }) as unknown as AudioBuffer,
+          installToWorklet(id) {
+            installed.push(id);
+            return true;
+          },
+          evictFromWorklet() {},
+          clearWorkletSamples() {},
+          notifyWorkersVariantsBatch() {},
+          notifyWorkersReady() {},
+          notifyWorkersFontReady() {},
+          notifyWorkersState() {},
+          notifyWorkersStretchReady(meta) {
+            ready = meta;
+            resolve();
+          },
+          notifyWorkersStretchState(_s, _v, _r, _b, _e, state) {
+            failed = state;
+            resolve();
+          },
+          stretchInWorklet(id, src, begin, end, ratio) {
+            ask = { id, src, begin, end, ratio };
+            return Promise.resolve({ ok: true, bytes: 2048 });
+          },
+          onStatus() {},
+        });
+        void mgr
+          .registerSpecs([
+            {
+              source: {
+                _base: "https://example.com/kit/",
+                kick: ["kick.wav"],
+              },
+            },
+          ])
+          .then(() => mgr.requestBatch([["kick", 0, 2, 0, 1]]));
+      });
+      await done;
+      assert.equal(failed, "");
+      assert.deepEqual(installed, [1]);
+      assert.deepEqual(ask, { id: 2, src: 1, begin: 0, end: 1, ratio: 2 });
+      assert.ok(ready !== undefined);
+      assert.equal(ready.id, 2);
+      assert.equal(ready.variant, 0);
+      assert.equal(ready.ratio, 2);
+      assert.ok(Math.abs(ready.ds - 0.2) < 1e-9, `${ready.ds}`);
+      assert.equal(ready.sr, 48_000);
+      assert.equal(ready.ch, 1);
+      assert.equal(ready.bytes, 2048);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   test("SampleManager.offline replays local samples repeatedly, dedupes, clears, and caps RAM", async () => {

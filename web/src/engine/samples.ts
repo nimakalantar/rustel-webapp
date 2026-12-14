@@ -50,6 +50,32 @@ export interface ReadyFontMeta {
   zones: FontZoneMeta[];
 }
 
+/** A sample the engine asked for: a plain body, or a stretch of one. */
+export type SampleRequest =
+  | [sound: string, variant: number]
+  | [sound: string, variant: number, ratio: number, begin: number, end: number];
+
+/** True for a request carrying a stretch: `[sound, variant, ratio, begin, end]`. */
+export function isStretchRequest(
+  item: SampleRequest,
+): item is [string, number, number, number, number] {
+  return item.length >= 5;
+}
+
+/** A body rendered by `timeStretch` and seated in a slot of its own. */
+export interface ReadyStretchMeta {
+  sound: string;
+  variant: number;
+  ratio: number;
+  begin: number;
+  end: number;
+  id: number;
+  ds: number;
+  sr: number;
+  ch: number;
+  bytes: number;
+}
+
 export interface OfflineSamplePcm {
   sound: string;
   variant: number;
@@ -68,7 +94,17 @@ export interface OfflineFontPcm {
 export interface OfflineSamplesResult {
   samples: OfflineSamplePcm[];
   fonts: OfflineFontPcm[];
+  stretches: OfflineStretch[];
   variants: [string, number][];
+}
+
+/** A stretch the offline renderer still has to apply to its own DSP instance. */
+export interface OfflineStretch {
+  sound: string;
+  variant: number;
+  ratio: number;
+  begin: number;
+  end: number;
 }
 
 export interface SampleManagerCallbacks {
@@ -86,6 +122,22 @@ export interface SampleManagerCallbacks {
   notifyWorkersVariantsBatch(entries: [string, number][]): void;
   notifyWorkersReady(meta: ReadySampleMeta): void;
   notifyWorkersFontReady(meta: ReadyFontMeta): void;
+  notifyWorkersStretchReady?: (meta: ReadyStretchMeta) => void;
+  notifyWorkersStretchState?: (
+    sound: string,
+    variant: number,
+    ratio: number,
+    begin: number,
+    end: number,
+    state: "absent" | "loading" | "failed",
+  ) => void;
+  stretchInWorklet?: (
+    id: number,
+    sourceId: number,
+    begin: number,
+    end: number,
+    ratio: number,
+  ) => Promise<{ ok: boolean; bytes: number }>;
   notifyWorkersState(sound: string, variant: number, state: "absent" | "loading" | "failed"): void;
   onStatus(
     sound: string,
@@ -103,6 +155,8 @@ interface ResidentEntry {
   ids: number[];
   bytes: number;
   t: number;
+  /** Set for a body derived by `timeStretch`. */
+  stretch?: { ratio: number; begin: number; end: number };
 }
 
 interface RawFontZone {
@@ -245,9 +299,9 @@ export class SampleManager {
   syncWorker: () => void;
   variants: () => [string, number][];
   registerSpecs: (specs: readonly SampleSpec[]) => Promise<void>;
-  requestBatch: (items: readonly [string, number][]) => void;
+  requestBatch: (items: readonly SampleRequest[]) => void;
   offline: (
-    items: readonly [string, number][],
+    items: readonly SampleRequest[],
     specs?: readonly SampleSpec[],
   ) => Promise<OfflineSamplesResult>;
   getCatalog: () => Promise<SampleCatalogEntry[]>;
@@ -267,6 +321,9 @@ export class SampleManager {
     const resident = new Map<string, ResidentEntry>();
     const readyMeta = new Map<string, ReadySampleMeta>();
     const readyFonts = new Map<string, ReadyFontMeta>();
+    const readyStretch = new Map<string, ReadyStretchMeta>();
+    const stretchStates = new Map<string, SampleSlotState>();
+    const loads = new Map<string, Promise<void>>();
     const waveforms = new Map<string, [number[], number]>();
     const localNames = new Map<string, number>();
     const localRaw = new Map<string, ArrayBuffer>();
@@ -391,20 +448,30 @@ export class SampleManager {
       resident.delete(key);
       readyMeta.delete(key);
       readyFonts.delete(key);
+      readyStretch.delete(key);
+      stretchStates.delete(key);
+    };
+
+    const evictOldest = (): boolean => {
+      let oldest: ResidentEntry | undefined;
+      for (const entry of resident.values()) {
+        if (oldest === undefined || entry.t < oldest.t) oldest = entry;
+      }
+      if (oldest === undefined) return false;
+      dropResident(oldest.key, oldest);
+      if (oldest.stretch !== undefined) {
+        const { ratio, begin, end } = oldest.stretch;
+        cb.notifyWorkersStretchState?.(oldest.sound, oldest.variant, ratio, begin, end, "absent");
+      } else {
+        states.set(oldest.key, "absent");
+        cb.notifyWorkersState(oldest.sound, oldest.variant, "absent");
+      }
+      cb.onStatus(oldest.sound, oldest.variant, "evicted");
+      return true;
     };
 
     const evictToFit = (neededBytes: number): void => {
-      while (residentBytes + neededBytes > MAX_RESIDENT_BYTES && resident.size > 0) {
-        let oldest: ResidentEntry | undefined;
-        for (const entry of resident.values()) {
-          if (oldest === undefined || entry.t < oldest.t) oldest = entry;
-        }
-        if (oldest === undefined) break;
-        dropResident(oldest.key, oldest);
-        states.set(oldest.key, "absent");
-        cb.notifyWorkersState(oldest.sound, oldest.variant, "absent");
-        cb.onStatus(oldest.sound, oldest.variant, "evicted");
-      }
+      while (residentBytes + neededBytes > MAX_RESIDENT_BYTES && evictOldest()) {}
     };
 
     const stageAndCommit = async (
@@ -605,7 +672,7 @@ export class SampleManager {
       return staged;
     };
 
-    const ensureLoaded = async (sound: string, rawVariant: number): Promise<void> => {
+    const loadSource = async (sound: string, rawVariant: number): Promise<void> => {
       const myEpoch = epoch;
       const src = await resolveSource(sound, rawVariant);
       if (src === null) {
@@ -642,6 +709,110 @@ export class SampleManager {
       }
     };
 
+    /** Loads a source once: a second ask joins the fetch already in flight. */
+    const ensureLoaded = (sound: string, rawVariant: number): Promise<void> => {
+      const lk = `${sound}:${rawVariant}`;
+      const pending = loads.get(lk);
+      if (pending !== undefined) return pending;
+      const p = loadSource(sound, rawVariant);
+      loads.set(lk, p);
+      void p.finally(() => {
+        if (loads.get(lk) === p) loads.delete(lk);
+      });
+      return p;
+    };
+
+    const stretchKey = (
+      sound: string,
+      variant: number,
+      ratio: number,
+      begin: number,
+      end: number,
+    ): string => `${sound}:${variant}#ts:${ratio}:${begin}:${end}`;
+
+    /** Renders the region of a loaded source at `ratio` into a slot of its own. */
+    const ensureStretched = async (
+      sound: string,
+      rawVariant: number,
+      ratio: number,
+      begin: number,
+      end: number,
+    ): Promise<void> => {
+      // A local upload is already installed under the variant the engine
+      // named; anything else resolves through the catalog first.
+      let variant = rawVariant;
+      if (!readyMeta.has(`${sound}:${rawVariant}`)) {
+        const src = await resolveSource(sound, rawVariant);
+        if (src === null || src[0]) {
+          cb.notifyWorkersStretchState?.(sound, rawVariant, ratio, begin, end, "failed");
+          return;
+        }
+        variant = src[1];
+      }
+      const key = stretchKey(sound, variant, ratio, begin, end);
+      const current = stretchStates.get(key);
+      if (current === "loading" || current === "failed") return;
+      const existing = readyStretch.get(key);
+      const residentEntry = resident.get(key);
+      if (existing !== undefined && residentEntry !== undefined) {
+        residentEntry.t = ++tick;
+        cb.notifyWorkersStretchReady?.(existing);
+        return;
+      }
+      const myEpoch = epoch;
+      stretchStates.set(key, "loading");
+      try {
+        await ensureLoaded(sound, rawVariant);
+        if (myEpoch !== epoch) return;
+        const source = readyMeta.get(`${sound}:${variant}`);
+        if (source === undefined) throw new Error("the source did not load");
+        let id = allocateSlotId();
+        while (id === null && evictOldest()) id = allocateSlotId();
+        if (id === null) throw new Error("sample bank full");
+        const stretch = cb.stretchInWorklet;
+        if (stretch === undefined) throw new Error("this host has no sample stretcher");
+        const done = await stretch(id, source.id, begin, end, ratio);
+        if (myEpoch !== epoch) {
+          releaseSlotIds([id]);
+          return;
+        }
+        if (!done.ok || done.bytes <= 0) {
+          releaseSlotIds([id]);
+          throw new Error("the stretch failed");
+        }
+        const meta: ReadyStretchMeta = {
+          sound,
+          variant,
+          ratio,
+          begin,
+          end,
+          id,
+          ds: source.ds * (end - begin) * ratio,
+          sr: source.sr,
+          ch: source.ch,
+          bytes: done.bytes,
+        };
+        readyStretch.set(key, meta);
+        resident.set(key, {
+          key,
+          sound,
+          variant,
+          ids: [id],
+          bytes: done.bytes,
+          t: ++tick,
+          stretch: { ratio, begin, end },
+        });
+        residentBytes += done.bytes;
+        stretchStates.set(key, "ready");
+        cb.notifyWorkersStretchReady?.(meta);
+        evictToFit(0);
+      } catch (error) {
+        stretchStates.set(key, "failed");
+        cb.notifyWorkersStretchState?.(sound, variant, ratio, begin, end, "failed");
+        cb.onStatus(sound, variant, "failed", errText(error));
+      }
+    };
+
     const allVariants = (): [string, number][] => {
       const out: [string, number][] = [];
       for (const [k, u] of catalog) out.push([tagKey(k), u.length]);
@@ -657,6 +828,7 @@ export class SampleManager {
       if (out.length > 0) cb.notifyWorkersVariantsBatch(out);
       for (const meta of readyMeta.values()) cb.notifyWorkersReady(meta);
       for (const font of readyFonts.values()) cb.notifyWorkersFontReady(font);
+      for (const meta of readyStretch.values()) cb.notifyWorkersStretchReady?.(meta);
     };
 
     this.registerSpecs = async (specs: readonly SampleSpec[]): Promise<void> => {
@@ -670,20 +842,28 @@ export class SampleManager {
       }
     };
 
-    this.requestBatch = (items: readonly [string, number][]): void => {
-      for (const [sound, variant] of items) void ensureLoaded(sound, variant);
+    this.requestBatch = (items: readonly SampleRequest[]): void => {
+      for (const item of items) {
+        if (isStretchRequest(item)) {
+          void ensureStretched(item[0], item[1], item[2], item[3], item[4]);
+        } else {
+          void ensureLoaded(item[0], item[1]);
+        }
+      }
     };
 
     this.offline = async (
-      items: readonly [string, number][],
+      items: readonly SampleRequest[],
       specs?: readonly SampleSpec[],
     ): Promise<OfflineSamplesResult> => {
       const before = catalog.size + gmFonts.size;
       if (specs?.length) await this.registerSpecs(specs);
       const samples: OfflineSamplePcm[] = [];
       const fonts: OfflineFontPcm[] = [];
+      const stretches: OfflineStretch[] = [];
       let total = 0;
       const seen = new Set<string>();
+      const seenStretches = new Set<string>();
       const fit = (bytes: number): boolean => {
         if (total + bytes > MAX_RESIDENT_BYTES) return false;
         total += bytes;
@@ -694,25 +874,40 @@ export class SampleManager {
         if (fit(d.pcm.byteLength)) samples.push({ sound, variant, ...d });
       };
       await Promise.all(
-        items.map(async ([sound, rawVariant]) => {
+        items.map(async (item) => {
+          const [sound, rawVariant] = item;
+          const stretch = isStretchRequest(item)
+            ? { ratio: item[2], begin: item[3], end: item[4] }
+            : undefined;
           const dk = `${sound}:${rawVariant}`;
           if (seen.has(dk)) return;
           seen.add(dk);
           try {
             const local = localRaw.get(dk);
-            if (local) return await addSample(sound, rawVariant, local.slice(0));
-            const src = await resolveSource(sound, rawVariant);
-            if (!src || !isAllowedSampleUrl(src[2])) return;
-            const [isFont, variant, url] = src;
-            if (isFont) {
-              const zones = await decodeFontUrl(url);
-              if (fit(sumBytes(zones))) fonts.push({ sound, variant, zones });
+            if (local) {
+              await addSample(sound, rawVariant, local.slice(0));
             } else {
+              const src = await resolveSource(sound, rawVariant);
+              if (!src || !isAllowedSampleUrl(src[2])) return;
+              const [isFont, variant, url] = src;
+              if (isFont) {
+                if (stretch !== undefined) return;
+                const zones = await decodeFontUrl(url);
+                if (fit(sumBytes(zones))) fonts.push({ sound, variant, zones });
+                return;
+              }
               await addSample(
                 sound,
                 variant,
                 (await fetchCapped(url, MAX_FETCH_BYTES)).buffer as ArrayBuffer,
               );
+            }
+            if (stretch !== undefined) {
+              const k = stretchKey(sound, rawVariant, stretch.ratio, stretch.begin, stretch.end);
+              if (!seenStretches.has(k)) {
+                seenStretches.add(k);
+                stretches.push({ sound, variant: rawVariant, ...stretch });
+              }
             }
           } catch {}
         }),
@@ -720,6 +915,7 @@ export class SampleManager {
       return {
         samples,
         fonts,
+        stretches,
         variants: specs?.length || catalog.size + gmFonts.size !== before ? allVariants() : [],
       };
     };
@@ -763,7 +959,18 @@ export class SampleManager {
 
     this.clearAll = (): void => {
       epoch += 1;
-      for (const m of [resident, readyMeta, readyFonts, waveforms, localNames, localRaw, states]) {
+      for (const m of [
+        resident,
+        readyMeta,
+        readyFonts,
+        readyStretch,
+        stretchStates,
+        loads,
+        waveforms,
+        localNames,
+        localRaw,
+        states,
+      ]) {
         m.clear();
       }
       localRawBytes = residentBytes = 0;

@@ -987,6 +987,52 @@ pub extern "C" fn engine_register_sample(
     engine.needs_fill = true;
 }
 
+/// Registers a body rendered by `timeStretch`: the region of `sound` at
+/// `variant`, stretched by `ratio`, now seated in `id`.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_register_stretched_sample(
+    name_len: u32,
+    variant: u32,
+    ratio: f64,
+    begin: f64,
+    end: f64,
+    id: u32,
+    duration_secs: f32,
+) {
+    let Some(engine) = engine() else { return };
+    let Some(name) = scratch_str(&engine.scratch, name_len) else {
+        return;
+    };
+    engine.catalog.register_stretched_ready(
+        name,
+        variant,
+        ratio as f32,
+        (begin, end),
+        SampleId(id),
+        f64::from(duration_secs),
+    );
+    engine.needs_fill = true;
+}
+
+/// Forgets or fails a derived body. `state`: 0=absent, 1=loading, 3=failed.
+#[unsafe(no_mangle)]
+pub extern "C" fn engine_set_stretched_state(
+    name_len: u32,
+    variant: u32,
+    ratio: f64,
+    begin: f64,
+    end: f64,
+    state: u32,
+) {
+    let Some(engine) = engine() else { return };
+    let Some(name) = scratch_str(&engine.scratch, name_len) else {
+        return;
+    };
+    engine
+        .catalog
+        .set_stretched_state(name, variant, ratio as f32, (begin, end), state);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn engine_begin_font() {
     if let Some(engine) = engine() {
