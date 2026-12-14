@@ -1184,11 +1184,11 @@ describe("SampleManager waveform preview", () => {
         onStatus() {},
       });
       void mgr
-        .installLocalFile("horn", 0, new ArrayBuffer(64))
+        .installLocalFile("longtake", 0, new ArrayBuffer(64))
         .catch((error: unknown) => reject(error));
     });
     const meta = await ready;
-    assert.equal(meta.sound, "horn");
+    assert.equal(meta.sound, "longtake");
     assert.equal(meta.ch, 2);
     assert.ok(meta.bytes > 16 * 1024 * 1024, `${meta.bytes} bytes`);
     assert.ok(meta.bytes < 64 * 1024 * 1024, `${meta.bytes} bytes`);

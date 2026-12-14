@@ -1245,12 +1245,12 @@ async function scores(result: Result): Promise<void> {
     await requestSample({
       type: "uploadSample",
       id: --sampleRequestId,
-      sound: "hornlike",
+      sound: "longtake",
       variant: 0,
-      name: "hornlike.wav",
+      name: "longtake.wav",
       bytes: stereoWav(60, 220, 44_100),
     });
-    await bench.play('s("hornlike")');
+    await bench.play('s("longtake")');
     await sleep(600);
     largeLocalSample = (await peakOver(400)) > 0.02;
     await bench.stop();
@@ -1258,7 +1258,7 @@ async function scores(result: Result): Promise<void> {
     // The whole take stretched, the way the horn hook is rendered. The
     // vocoder renders a long body before the first hap can use it, so wait
     // for the peak instead of assuming a fixed render time.
-    await bench.play('setcps(1)\ns("hornlike").timeStretch(0.657)');
+    await bench.play('setcps(1)\ns("longtake").timeStretch(0.657)');
     let stretchPeak = 0;
     for (let i = 0; i < 24 && stretchPeak <= 0.02; i += 1) {
       await sleep(500);
