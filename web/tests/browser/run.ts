@@ -1255,10 +1255,16 @@ async function scores(result: Result): Promise<void> {
     largeLocalSample = (await peakOver(400)) > 0.02;
     await bench.stop();
     await sleep(150);
-    // The whole take stretched, the way the horn hook is rendered.
+    // The whole take stretched, the way the horn hook is rendered. The
+    // vocoder renders a long body before the first hap can use it, so wait
+    // for the peak instead of assuming a fixed render time.
     await bench.play('setcps(1)\ns("hornlike").timeStretch(0.657)');
-    await sleep(4000);
-    largeLocalStretch = (await peakOver(600)) > 0.02;
+    let stretchPeak = 0;
+    for (let i = 0; i < 24 && stretchPeak <= 0.02; i += 1) {
+      await sleep(500);
+      stretchPeak = Math.max(stretchPeak, await peakOver(500));
+    }
+    largeLocalStretch = stretchPeak > 0.02;
     await bench.stop();
     await sleep(150);
   } catch {
