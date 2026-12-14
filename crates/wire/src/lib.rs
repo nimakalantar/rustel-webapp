@@ -5,8 +5,10 @@ use rustel_audio::{
     SampleControls, SampleHold, SampleId, StaticBiquad, SynthSource, Waveform,
 };
 
-/// Largest interleaved PCM body the web sample bank accepts.
-pub const MAX_SAMPLE_FLOATS: usize = 4 * 1024 * 1024;
+/// Largest interleaved PCM body the web sample bank accepts: 16 million
+/// floats, 64 MiB. A long local take, such as an 87 s stereo file at 44.1 kHz,
+/// is 30.6 MiB decoded and must fit.
+pub const MAX_SAMPLE_FLOATS: usize = 16 * 1024 * 1024;
 
 pub const CONTROL_WORDS: usize = 9;
 pub const MAX_ORBITS: usize = 16;

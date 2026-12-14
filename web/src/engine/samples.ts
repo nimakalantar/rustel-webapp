@@ -14,8 +14,8 @@ import type { SampleSpec } from "./score/names.ts";
 
 /** Hard resident PCM memory ceiling across all loaded samples and soundfonts (64 MiB). */
 const MAX_RESIDENT_BYTES = 64 * 1024 * 1024;
-/** Maximum single decoded sample PCM size matching dsp.wasm MAX_SAMPLE_FLOATS (16 MiB). */
-const MAX_SINGLE_BYTES = 16 * 1024 * 1024;
+/** Maximum single decoded sample PCM size matching dsp.wasm MAX_SAMPLE_FLOATS (64 MiB). */
+const MAX_SINGLE_BYTES = 64 * 1024 * 1024;
 /** Maximum single audio or soundfont fetch size (8 MiB). */
 const MAX_FETCH_BYTES = 8 * 1024 * 1024;
 /** Maximum PCM floats transferred in one chunk (16K floats = 64 KiB) to avoid audio thread stalls. */
@@ -411,7 +411,11 @@ export class SampleManager {
     const decodeOne = async (raw: ArrayBuffer) => {
       const buf = await cb.decode(raw);
       const { pcm, channels: ch } = extractInterleaved(buf);
-      if (pcm.byteLength > MAX_SINGLE_BYTES) throw new Error("size limit");
+      if (pcm.byteLength > MAX_SINGLE_BYTES) {
+        throw new Error(
+          `sample is ${(pcm.byteLength / (1024 * 1024)).toFixed(1)} MiB decoded, over the ${MAX_SINGLE_BYTES / (1024 * 1024)} MiB limit`,
+        );
+      }
       return { pcm, ch, sr: buf.sampleRate, ds: buf.duration };
     };
 

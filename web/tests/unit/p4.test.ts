@@ -37,7 +37,11 @@ import {
   packRgba32,
   VisualEngine,
 } from "../../src/app/visuals.ts";
-import { type ReadyStretchMeta, SampleManager } from "../../src/engine/samples.ts";
+import {
+  type ReadySampleMeta,
+  type ReadyStretchMeta,
+  SampleManager,
+} from "../../src/engine/samples.ts";
 import { BUNDLED_STRETCH_VARIANT, type WidgetInfo } from "../../src/protocol.ts";
 
 function makeWidget(
@@ -1154,6 +1158,40 @@ describe("SampleManager waveform preview", () => {
       (globalThis as unknown as { document: unknown }).document = origDoc;
       (globalThis as unknown as { window: unknown }).window = origWin;
     }
+  });
+
+  test("SampleManager accepts a long local take over the old per-sample cap", async () => {
+    // 86.8 s of stereo 44.1 kHz PCM: 30.6 MiB decoded, over the old 16 MiB cap.
+    const frames = 3_830_000;
+    const channel = new Float32Array(frames).fill(0.1);
+    const ready = new Promise<ReadySampleMeta>((resolve, reject) => {
+      const mgr = new SampleManager({
+        decode: async () =>
+          ({
+            length: frames,
+            numberOfChannels: 2,
+            sampleRate: 44_100,
+            duration: frames / 44_100,
+            getChannelData: () => channel,
+          }) as unknown as AudioBuffer,
+        installToWorklet: () => true,
+        evictFromWorklet() {},
+        clearWorkletSamples() {},
+        notifyWorkersVariantsBatch() {},
+        notifyWorkersReady: resolve,
+        notifyWorkersFontReady() {},
+        notifyWorkersState() {},
+        onStatus() {},
+      });
+      void mgr
+        .installLocalFile("horn", 0, new ArrayBuffer(64))
+        .catch((error: unknown) => reject(error));
+    });
+    const meta = await ready;
+    assert.equal(meta.sound, "horn");
+    assert.equal(meta.ch, 2);
+    assert.ok(meta.bytes > 16 * 1024 * 1024, `${meta.bytes} bytes`);
+    assert.ok(meta.bytes < 64 * 1024 * 1024, `${meta.bytes} bytes`);
   });
 
   test("SampleManager preserves note-keyed manifest keys for engine pitch resolution", async () => {
