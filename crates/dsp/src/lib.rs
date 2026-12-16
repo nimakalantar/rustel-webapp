@@ -2050,7 +2050,7 @@ mod tests {
     fn a_long_local_take_fits_the_bank() {
         let _guard = DSP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _layout = unsafe { dsp_init(48_000, 8).as_ref() }.expect("the renderer starts");
-        // 86.9 s of stereo PCM at 44.1 kHz: 7,660,000 floats, 30.6 MiB.
+        // 86.9 s of stereo PCM at 44.1 kHz: 7,660,000 floats, 30.6 MB (29.2 MiB).
         let frames = 3_830_000u32;
         let ptr = dsp_sample_begin(1, 44_100, 2, frames * 2);
         assert!(!ptr.is_null(), "the long take is accepted");

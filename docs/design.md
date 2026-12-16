@@ -83,7 +83,8 @@ Sample fetching never runs inside the locked-down score Worker. The frame owns
 on demand, decodes via `AudioContext.decodeAudioData`, extracts interleaved
 PCM, releases the `AudioBuffer` immediately, streams PCM to the AudioWorklet in
 64 KiB chunks, and enforces a 64 MiB resident memory ceiling with a 64 MiB
-per-sample limit. Drag-and-drop local audio files install through the same path.
+per-local-sample limit and a 16 MiB per-download limit. Drag-and-drop local
+audio files install through the same path.
 
 Convolution reverb (`room`) uses `rustfft::algorithm::Radix4` directly on wasm
 to avoid bundling unused mixed-radix planners. When `dsp_render` sees an orbit
@@ -148,7 +149,7 @@ suite in headless Chrome.
 - A promoted standby holds the last good score only. Names registered by an
   earlier score that are not in the current score are not preserved.
 - Sample memory in the renderer is capped at 64 MiB via LRU eviction, with a
-  64 MiB single-sample limit, and
+  64 MiB local-sample limit and a 16 MiB download limit, and
   reverb responses are capped at 20 MiB and 8 entries.
 - Offline WAV export runs in a short-lived sandboxed Worker up to 120 s using
   the built-in synths and bundled `bd` sample.

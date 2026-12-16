@@ -1238,7 +1238,7 @@ async function scores(result: Result): Promise<void> {
     timeStretchLive = false;
   }
 
-  // 60 s of stereo 44.1 kHz is 21.2 MiB decoded: over the old 16 MiB cap.
+  // 60 s of stereo 44.1 kHz is 20.2 MiB (21.2 MB) decoded: over the old 16 MiB cap.
   let largeLocalSample = false;
   let largeLocalStretch = false;
   try {
